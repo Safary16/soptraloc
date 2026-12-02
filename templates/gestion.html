@@ -368,7 +368,7 @@ document.getElementById('fCliente').addEventListener('change', cargarStock);
 document.getElementById('fNave').addEventListener('keydown', e=>{ if(e.key==='Enter') cargarStock(); });
 document.getElementById('fSearch').addEventListener('keydown', e=>{ if(e.key==='Enter') cargarStock(); });
 
-// Permitir pre-filtros por URL (?estado=liberado&cliente=WALMART&nave=...&search=...)
+// Permitir pre-filtros por URL (?estado=liberado&cliente=Cliente%20A&nave=...&search=...)
 (function initFiltrosUrl(){
     try {
         const p = new URLSearchParams(window.location.search);

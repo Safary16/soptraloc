@@ -102,8 +102,8 @@ class Command(BaseCommand):
             }
         )
         
-        # El Peñón - Drop & Hook único
-        cd_el_penon, _ = CD.objects.get_or_create(
+        # CD Norte - Drop & Hook único
+        cd_norte, _ = CD.objects.get_or_create(
             codigo='PENON',
             defaults={
                 'nombre': 'CD Bodega Norte',
@@ -248,13 +248,13 @@ class Command(BaseCommand):
             }
         )
         
-        # Programación sin conductor (pero con tiempo) a El Peñón (drop & hook)
+        # Programación sin conductor (pero con tiempo) a CD Norte (drop & hook)
         cont008 = Container.objects.get(container_id='CONT008')
         driver2 = Driver.objects.get(nombre='Conductor Demo Poniente')
         Programacion.objects.get_or_create(
             container=cont008,
             defaults={
-                'cd': cd_el_penon,
+                'cd': cd_norte,
                 'fecha_programada': now + timedelta(days=5),
                 'cliente': 'Ferretería Andina',
                 'driver': driver2,

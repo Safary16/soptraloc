@@ -5,7 +5,7 @@
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12+-blue.svg)](https://www.python.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Ready-blue.svg)](https://www.postgresql.org/)
 
-Sistema profesional de gestión de contenedores para CCTi con **integración Mapbox**, **asignación inteligente de conductores** y **seguimiento en tiempo real**.
+Sistema profesional de gestión de contenedores con **integración Mapbox**, **asignación inteligente de conductores** y **seguimiento en tiempo real**.
 
 ---
 
@@ -89,11 +89,11 @@ Score Total = (Disponibilidad × 30%) +
 
 ### 🏢 Centros de Distribución (CDs)
 
-- **2 tipos**: CCTI (almacenes propios) y Clientes
+- **2 tipos**: centros propios y clientes
 - **Capacidades configurables** por tipo de contenedor
 - **Gestión de vacíos**: 
-  - Recepción de contenedores vacíos en CCTI
-  - Retiro de vacíos desde CCTI
+  - Recepción de contenedores vacíos en centros propios
+  - Retiro de vacíos desde centros propios
   - Control de capacidad disponible
 
 ### 📊 Dashboard y Alertas
@@ -451,7 +451,7 @@ Ver guías detalladas:
 - Evento: "cambio_estado"
 
 ### 8. Gestión de Vacíos
-- Control de retorno a CCTI
+- Control de retorno a centros propios
 - Verificación de capacidad
 - Estados: `en_almacen_ccti` → `vacio_en_ruta` → `devuelto`
 
@@ -493,7 +493,7 @@ def calcular_score(conductor, programacion):
    - Email automático (opcional)
 
 2. **Alerta de Capacidad**:
-   - CCTI lleno
+   - Centro propio lleno
    - Conductor sin disponibilidad
 
 3. **Alerta de Estado**:
@@ -539,7 +539,7 @@ python manage.py cargar_datos_prueba
 
 Crea:
 - 5 Conductores
-- 3 CDs (2 CCTI + 1 Cliente)
+- 3 CDs (2 propios + 1 cliente)
 - 10 Contenedores con diferentes estados
 - 5 Programaciones
 
@@ -572,7 +572,7 @@ Crea:
 
 ## 📄 Licencia
 
-Este proyecto es software propietario de CCTi.
+Proyecto demo de vitrina — software propietario. Los datos mostrados son ficticios (prefijo SIM-).
 
 ---
 
