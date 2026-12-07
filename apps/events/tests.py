@@ -144,7 +144,7 @@ class AuditoriaEventsAPITests(TestCase):
             self.assertEqual(evento['container_id'], 'APIE1234567')
 
     def test_filter_by_event_type(self):
-        response = self.client.comb = self.client.get('/api/auditoria/?event_type=inicio_ruta')
+        response = self.client.get('/api/auditoria/?event_type=inicio_ruta')
         data = response.json()
         self.assertEqual(data['total'], 1)
         self.assertEqual(data['eventos'][0]['event_type'], 'inicio_ruta')
@@ -171,3 +171,32 @@ class AuditoriaEventsAPITests(TestCase):
     def test_negative_offset_clamped_to_zero(self):
         response = self.client.get('/api/auditoria/?offset=-5')
         self.assertEqual(response.json()['offset'], 0)
+
+    def test_filter_by_numeric_pk(self):
+        """Regresión: el docstring promete filtrar por "id numérico o
+        container_id texto" pero solo se filtraba por texto normalizado —
+        ?container_id=<pk> devolvía 0 filas (o peor, matcheaba un texto que
+        normalizara al mismo número). El pk numérico debe encontrar al
+        contenedor correcto."""
+        response = self.client.get(
+            f'/api/auditoria/?container_id={self.container.pk}'
+        )
+        data = response.json()
+        self.assertEqual(data['total'], 5)
+        for evento in data['eventos']:
+            self.assertEqual(evento['container_id'], 'APIE1234567')
+
+    def test_numeric_pk_filter_does_not_break_text_filter(self):
+        """Un container_id de TEXTO sigue filtrando por texto aunque el valor
+        tenga solo dígitos dentro (norm: 'APIE1234567')."""
+        response = self.client.get('/api/auditoria/?container_id=APIE 123456-7')
+        data = response.json()
+        self.assertEqual(data['total'], 5)
+        for evento in data['eventos']:
+            self.assertEqual(evento['container_id'], 'APIE1234567')
+
+    def test_numeric_filter_matching_nothing_returns_empty(self):
+        response = self.client.get('/api/auditoria/?container_id=999999')
+        data = response.json()
+        self.assertEqual(data['total'], 0)
+        self.assertEqual(data['eventos'], [])
