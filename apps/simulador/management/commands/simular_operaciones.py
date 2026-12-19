@@ -5,8 +5,8 @@ Crea (o limpia) datos ficticios: CDs de cliente/patio, conductores con
 RUT/patente válidos, depósitos, y hasta N contenedores recorriendo el ciclo
 FSM completo con timestamps coherentes, programaciones, eventos,
 TiempoOperacion y TiempoViaje con ruido realista (hora punta, habilidad del
-conductor, día de semana). El objetivo: poblar el sistema sin datos reales y
-alimentar el motor de aprendizaje con historia plausible.
+conductor, día de semana). El objetivo: poblar el sistema sin datos reales;
+los viajes sintéticos quedan marcados y excluidos del aprendizaje operativo.
 
 Marcadores de datos sintéticos (para --limpiar):
   - CD.codigo   startswith 'SIM-'
@@ -275,6 +275,7 @@ class Command(BaseCommand):
                 hora_del_dia=fecha_salida.hour,
                 dia_semana=fecha_salida.weekday(),
                 ruta_firma=prog.ruta_firma,
+                es_simulacion=True,
             )
             Event.objects.create(container=cont, event_type='inicio_ruta',
                                  detalles={'simulado': True}, usuario='simulador')
