@@ -8,16 +8,18 @@ Estos tests verifican que (1) los endpoints de token existen y funcionan,
 from django.contrib.auth import get_user_model
 from rest_framework.test import APITestCase
 
+TEST_PASSWORD = "pass-test-1234"
+
 
 class JWTAuthTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.user = get_user_model().objects.create_user(
-            username='jwt_tester', password='pass-test-1234'
+            username='jwt_tester', password=TEST_PASSWORD
         )
 
     def test_token_obtain_ok(self):
-        r = self.client.post('/api/token/', {'username': 'jwt_tester', 'password': 'pass-test-1234'})
+        r = self.client.post('/api/token/', {'username': 'jwt_tester', 'password': TEST_PASSWORD})
         self.assertEqual(r.status_code, 200)
         self.assertIn('access', r.data)
         self.assertIn('refresh', r.data)
