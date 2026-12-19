@@ -39,6 +39,12 @@ class Programacion(models.Model):
         ('PARCIAL', 'Parcial'),
         ('FALLIDO', 'Fallido'),
     ]
+
+    TIPO_MOVIMIENTO_CHOICES = [
+        ('imp', 'Importación'),
+        ('expo', 'Exportación'),
+        ('retorno_vacio', 'Retorno Vacío'),
+    ]
     
     # Relaciones
     container = models.OneToOneField(
@@ -54,6 +60,14 @@ class Programacion(models.Model):
         blank=True,
         related_name='programaciones',
         verbose_name='Conductor'
+    )
+    driver2 = models.ForeignKey(
+        Driver,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='programaciones_segundo_tramo',
+        verbose_name='Conductor segundo tramo (entrega en CD)'
     )
     cd = models.ForeignKey(
         CD,
@@ -76,6 +90,20 @@ class Programacion(models.Model):
     requiere_seguimiento_especial = models.BooleanField(default=False, verbose_name='Requiere Seguimiento Especial')
     ventana_horaria_inicio = models.DateTimeField(null=True, blank=True, verbose_name='Ventana Horaria Inicio')
     ventana_horaria_fin = models.DateTimeField(null=True, blank=True, verbose_name='Ventana Horaria Fin')
+    tipo_movimiento = models.CharField(
+        max_length=20,
+        choices=TIPO_MOVIMIENTO_CHOICES,
+        default='imp',
+        verbose_name='Tipo de Movimiento (programación)',
+        help_text='imp = importación; expo = exportación; retorno_vacio = retorno de vacío.'
+    )
+    auto_pivot_motivo = models.CharField(
+        max_length=120,
+        blank=True,
+        default='',
+        verbose_name='Motivo del auto-pivote',
+        help_text='Motivo del último auto-pivote de esta programación; vacío si nunca pivoteó.'
+    )
     
     # Datos de ruta
     eta_minutos = models.IntegerField(null=True, blank=True, verbose_name='ETA (minutos)')
@@ -538,6 +566,10 @@ class TiempoViaje(models.Model):
         default=False,
         help_text='Marca viajes anómalos (pausas largas, desvíos) para excluir'
     )
+    es_simulacion = models.BooleanField(
+        default=False,
+        help_text='Viaje generado por simulación; no debe alimentar learning_engine.'
+    )
     tipo_operacion = models.CharField(
         max_length=20,
         choices=[
@@ -606,7 +638,7 @@ class TiempoViaje(models.Model):
         # Extraer hora del día (semana no se usa en los filtros)
         hora_del_dia = hora_salida.hour
         
-        # Filtros base: origen/destino similares + sin anomalías + últimos 60 días
+        # Filtros base: origen/destino similares + viajes reales sin anomalías + últimos 60 días
         fecha_limite = timezone.now() - timedelta(days=60)
         
         filtros_base = Q(
@@ -619,6 +651,7 @@ class TiempoViaje(models.Model):
             destino_lon__gte=Decimal(str(destino_coords[1])) - radio,
             destino_lon__lte=Decimal(str(destino_coords[1])) + radio,
             anomalia=False,
+            es_simulacion=False,
             fecha__gte=fecha_limite
         )
         

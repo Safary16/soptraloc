@@ -54,7 +54,7 @@
                                 <i class="fas fa-store"></i> ¿Para qué cliente es esta nave?
                             </label>
                             <input type="text" class="form-control" name="cliente" list="clientes-conocidos"
-                                   placeholder="Ej: WALMART, EASY, BROWNE…" required>
+                                   placeholder="Ej: Cliente A, Cliente B…" required>
                             <datalist id="clientes-conocidos">
                                 {% for cl in clientes_conocidos %}
                                 <option value="{{ cl }}">

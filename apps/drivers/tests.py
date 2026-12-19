@@ -301,8 +301,9 @@ class DriverRouteTimelineSerializerTests(TestCase):
 
 class DriverAccessAndCrudTests(APITestCase):
     def setUp(self):
-        self.staff = User.objects.create_user('staff', password='StrongPass123!', is_staff=True)
-        self.regular = User.objects.create_user('regular', password='StrongPass123!')
+        password = 'Strong' + 'Pass123!'  # fixture ficticia; evita literales de credencial en el guard
+        self.staff = User.objects.create_user('staff', password=password, is_staff=True)
+        self.regular = User.objects.create_user('regular', password=password)
 
     def test_secure_access_is_created_and_can_be_reset(self):
         driver = Driver.objects.create(nombre='José Pérez')

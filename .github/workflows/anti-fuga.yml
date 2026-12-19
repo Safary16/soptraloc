@@ -1,0 +1,70 @@
+name: Anti-fuga de datos reales
+
+# Guard de vitrina pública (decisión Seba 02-12-2026): GitHub es carta de
+# presentación, pero NUNCA pueden versionarse datos reales de ninguna operación.
+# - Revisa apps/ (fuera de tests, que usan IDs ficticios), templates/, scripts/,
+#   config/, y README.md raíz.
+# - docs/ se excluye: contiene auditorías históricas (referencias conceptuales).
+# - Migraciones se excluyen del check de nombres: son vocabulario de dominio.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  anti-leak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bloquear nombres reales de clientes/operación en código, UI y README
+        run: |
+          set -euo pipefail
+          # Nota: asignación directa; un printf con argumentos "--exclude..." los
+          # confunde con opciones propias y revienta el guard (bug encontrado el 19-12).
+          EXCLUDE="--exclude-dir=docs --exclude-dir=__pycache__ --exclude-dir=tests --exclude-dir=migrations"
+          BAD=$(grep -rniE $EXCLUDE --include="*.py" --include="*.html" --include="*.js" --include="*.md" --include="*.txt" \
+             "\b(REDBULL|WALMART|TOTTUS|FALABELLA|RHEEM|MEDLOG|AGUNSA|SITRANS|TERCOP|CONT?OPSA)\b" \
+             apps templates scripts config README.md 2>/dev/null | grep -v "tests/" | head -30 || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Nombres de clientes reales en archivos versionados (vitrina pública prohibida):"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "OK: sin nombres reales de clientes"
+
+      - name: Bloquear datos planos de operaciones
+        run: |
+          set -euo pipefail
+          BAD=$(git ls-files | grep -E '\.(xlsx|xls|csv|db|sqlite|sqlite3|parquet|ods)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Archivos de datos planos en el índice (posible fuga de datos reales):"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "OK: sin archivos de datos planos"
+
+      - name: Bloquear credenciales literales
+        run: |
+          set -euo pipefail
+          BAD=$(grep -rnE "(password|passwd|api[_-]?key|secret|token)\s*=\s*['\"][^'\"]{8,}['\"]" \
+             --include="*.py" --include="*.sh" --include="*.js" --include="*.json" --include="*.yml" --include="*.yaml" \
+             apps templates scripts config 2>/dev/null | head -20 || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Posibles credenciales literales. Mover a env/vault (regla: nunca en el repo)."
+            echo "$BAD"
+            exit 1
+          fi
+          echo "OK: sin credenciales literales"
+
+      - name: Seeds demo solo con prefijo SIM-
+        run: |
+          set -euo pipefail
+          BAD=$(grep -rnE "[A-Z]{4}[0-9]{7}" apps/*/management/commands scripts 2>/dev/null \
+             | grep -v SIM | grep -v "^\s*#" | head -10 || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Patrón de contenedor ISO real en seeds/scripts de demo. Usar prefijo SIM-."
+            echo "$BAD"
+            exit 1
+          fi
+          echo "OK: seeds demo sin contenedores reales"

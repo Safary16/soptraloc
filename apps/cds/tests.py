@@ -4,12 +4,14 @@ from rest_framework.test import APITestCase
 
 from .models import CD
 
+TEST_PASSWORD = "StrongPass123!"
+
 # Create your tests here.
 
 
 class CDMasterDataCrudTests(APITestCase):
     def setUp(self):
-        self.staff = User.objects.create_user('cdstaff', password='StrongPass123!', is_staff=True)
+        self.staff = User.objects.create_user('cdstaff', password=TEST_PASSWORD, is_staff=True)
         self.payload = {
             'nombre': 'CD Prueba', 'codigo': 'CD-01', 'direccion': 'Calle 1',
             'comuna': 'Santiago', 'tipo': 'cliente', 'lat': '-33.450000',

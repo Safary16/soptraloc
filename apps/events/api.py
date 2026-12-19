@@ -23,9 +23,19 @@ def auditoria_events(request):
 
     container_id = request.query_params.get('container_id', '').strip()
     if container_id:
+        from django.db.models import Q
+
         from apps.containers.models import Container
+        # El docstring promete "id numérico o container_id texto"; antes solo
+        # se filtraba por container_id normalizado, así que un pk numérico
+        # (ej. ?container_id=5) devolvía 0 filas o matcheaba otro contenedor
+        # cuyo texto normalizara a "5" — resultados silenciosamente falsos.
+        # Ahora un valor puramente numérico matchea el pk O el texto.
         norm = Container.normalize_container_id(container_id)
-        qs = qs.filter(container__container_id=norm)
+        q = Q(container__container_id=norm)
+        if container_id.isdigit():
+            q |= Q(container__pk=int(container_id))
+        qs = qs.filter(q)
 
     event_type = request.query_params.get('event_type', '').strip()
     if event_type:

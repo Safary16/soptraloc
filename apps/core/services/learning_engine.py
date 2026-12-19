@@ -66,7 +66,9 @@ class OperationalLearningEngine:
     @classmethod
     def _history(cls, origin, destination):
         cutoff = timezone.localdate() - timedelta(days=cls.HISTORY_DAYS)
-        rows = TiempoViaje.objects.filter(anomalia=False, fecha__gte=cutoff).exclude(conductor__excluir_ml=True).select_related('conductor')
+        rows = TiempoViaje.objects.filter(
+            anomalia=False, es_simulacion=False, fecha__gte=cutoff,
+        ).exclude(conductor__excluir_ml=True).select_related('conductor')
         return [
             row for row in rows
             if cls._near(row.origen_lat, float(origin[0]))
@@ -116,7 +118,9 @@ class OperationalLearningEngine:
     @classmethod
     def _compute_driver_profile(cls, driver, rows=None):
         rows = rows if rows is not None else list(
-            TiempoViaje.objects.filter(conductor=driver, anomalia=False).exclude(conductor__excluir_ml=True).order_by('-fecha')[:40]
+            TiempoViaje.objects.filter(
+                conductor=driver, anomalia=False, es_simulacion=False,
+            ).exclude(conductor__excluir_ml=True).order_by('-fecha')[:40]
         )
         factors = [r.calcular_factor_correccion() for r in rows if r.tiempo_mapbox_min > 0 and r.tiempo_real_min > 0]
         samples = len(factors)

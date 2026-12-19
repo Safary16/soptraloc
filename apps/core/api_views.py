@@ -218,6 +218,7 @@ def analytics_conductores(request):
         TiempoViaje.objects.filter(
             conductor__isnull=False,
             anomalia=False,
+            es_simulacion=False,
             fecha__gte=cutoff_date,
         )
         .only(

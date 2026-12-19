@@ -10,12 +10,10 @@ djangorestframework==3.16.1
 django-cors-headers==4.6.0
 django-filter==24.3
 djangorestframework-simplejwt==5.3.1
-drf-yasg==1.21.11
 
 # Excel processing
 openpyxl==3.1.2
 pandas==2.2.3
-xlrd==2.0.1
 numpy>=1.26.0,<2.0.0
 
 # Mapbox integration

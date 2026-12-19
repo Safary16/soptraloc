@@ -1,15 +1,14 @@
-from rest_framework import viewsets, status
+from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
 from django.utils import timezone
 from datetime import timedelta
 
-from apps.notifications.models import Notification, NotificationPreference
+from apps.notifications.models import Notification
 from apps.notifications.serializers import (
     NotificationSerializer,
-    NotificationListSerializer,
-    NotificationPreferenceSerializer
+    NotificationListSerializer
 )
 from apps.notifications.services import NotificationService
 
@@ -160,33 +159,3 @@ class NotificationViewSet(viewsets.ModelViewSet):
         })
 
 
-class NotificationPreferenceViewSet(viewsets.ModelViewSet):
-    """
-    ViewSet para gestión de preferencias de notificación
-    """
-    queryset = NotificationPreference.objects.all()
-    serializer_class = NotificationPreferenceSerializer
-    permission_classes = [IsAuthenticatedOrReadOnly]
-    filterset_fields = ['usuario', 'canal', 'activo']
-    ordering = ['usuario', 'canal']
-    
-    @action(detail=False, methods=['get'])
-    def por_usuario(self, request):
-        """
-        Obtiene preferencias de un usuario específico
-        """
-        usuario = request.query_params.get('usuario')
-        if not usuario:
-            return Response(
-                {'error': 'Parámetro usuario requerido'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        preferencias = self.queryset.filter(usuario=usuario)
-        serializer = self.get_serializer(preferencias, many=True)
-        
-        return Response({
-            'success': True,
-            'usuario': usuario,
-            'preferencias': serializer.data
-        })

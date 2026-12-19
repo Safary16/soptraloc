@@ -70,7 +70,6 @@ INSTALLED_APPS = [
     'apps.events',
     'apps.cds',
     'apps.notifications',
-    'apps.simulador',
 ]
 
 MIDDLEWARE = [
@@ -231,6 +230,7 @@ LOGIN_REDIRECT_URL = '/driver/dashboard/'
 LOGOUT_REDIRECT_URL = '/driver/login/'
 
 SITE_URL = config('SITE_URL', default='http://localhost:8000')
+# SIMULATION_MODE: reservado (lo activa el frente de simulación)
 
 # Logging para capturar cualquier error 500 en producción (Render)
 LOGGING = {
