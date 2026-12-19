@@ -20,7 +20,9 @@ jobs:
       - name: Bloquear nombres reales de clientes/operación en código, UI y README
         run: |
           set -euo pipefail
-          EXCLUDE=$(printf '--exclude-dir=docs --exclude-dir=__pycache__ --exclude-dir=tests --exclude-dir=migrations')
+          # Nota: asignación directa; un printf con argumentos "--exclude..." los
+          # confunde con opciones propias y revienta el guard (bug encontrado el 19-12).
+          EXCLUDE="--exclude-dir=docs --exclude-dir=__pycache__ --exclude-dir=tests --exclude-dir=migrations"
           BAD=$(grep -rniE $EXCLUDE --include="*.py" --include="*.html" --include="*.js" --include="*.md" --include="*.txt" \
              "\b(REDBULL|WALMART|TOTTUS|FALABELLA|RHEEM|MEDLOG|AGUNSA|SITRANS|TERCOP|CONT?OPSA)\b" \
              apps templates scripts config README.md 2>/dev/null | grep -v "tests/" | head -30 || true)
