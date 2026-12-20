@@ -241,7 +241,7 @@ def generar_mundo(
             t0 = rng.uniform(480.0, 720.0, "ct")
             shocks.append(Shock("corte_ruta", t0, t0 + rng.uniform(120.0, 240.0, "cd"), magnitud=rng.uniform(0.6, 1.2, "cm")))
 
-    truth = TruthModel(topo, cfg, rng.child("truth"), esc, deterministic=determinista)
+    truth = TruthModel(topo, cfg, rng.child("truth"), esc, deterministic=determinista, dow=dow)
     info = {
         "n_camiones": float(len(camiones)),
         "n_servicios": float(len(servicios)),

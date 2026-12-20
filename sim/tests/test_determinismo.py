@@ -7,8 +7,6 @@ import os
 import subprocess
 import sys
 
-import pytest
-
 from sim import anon_bridge
 from sim.config import SimConfig
 from sim.engine import Engine

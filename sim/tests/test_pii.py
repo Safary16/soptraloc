@@ -9,7 +9,7 @@ import stat
 import pytest
 
 from sim import anon_bridge
-from sim.eval_runner import evaluar, main
+from sim.eval_runner import main
 
 from .conftest import REPO, hallazgos, valores_sensibles_reales
 

@@ -27,7 +27,6 @@ import ast
 import dataclasses
 import importlib
 import json
-import os
 import platform
 import sys
 import time
@@ -42,7 +41,7 @@ from .data import Datos, cargar_datos
 from .engine import Engine
 from .metrics import TITULARES, calibracion, comparar_pareado, hash_canonico, redondear, resumir
 from .policies import crear_politica
-from .predictors import LightGBMPredictor, TablaMedianasPredictor
+from .predictors import CampoPosteriorPredictor, LightGBMPredictor, TablaMedianasPredictor, resolver_spec_predictor
 from .randomization import DomainRandomizer, RandomizedPredictor
 from .rng import KeyedRNG
 from .scenarios import generar_mundo
@@ -70,9 +69,12 @@ def plan_rollouts(n: int, master: int, estratos: Tuple[Tuple[str, float], ...] =
 
 
 def crear_predictor(spec: str, datos: Datos, model_path: Optional[str] = None):
+    spec = resolver_spec_predictor(spec)
     base = TablaMedianasPredictor(datos)
     if spec in ("tabla", "tabla_medianas"):
         return base
+    if spec == "campo":
+        return CampoPosteriorPredictor(base, datos)
     if spec == "lightgbm":
         return LightGBMPredictor(base, model_path=model_path)
     if ":" in spec:
@@ -108,6 +110,8 @@ def _tarea(item: Tuple[int, str, int]) -> Dict[str, Any]:
     if hasattr(predictor, "set_indice_rollout"):
         predictor.set_indice_rollout(i)
     res = Engine(mundo, policy, predictor, cfg=cfg).run()
+    if cfg.truth == "campo":
+        mundo.info.update(mundo.truth.cobertura_ejecutada())
     return {
         "i": i, "estrato": estrato, "seed": seed, "metricas": res["metricas"],
         "bloqueos": res["bloqueos"], "mundo": mundo.info, "_calib": res["calib"],
@@ -139,6 +143,7 @@ def evaluar(
     quiet: bool = True,
 ) -> Dict[str, Any]:
     t0 = time.time()
+    predictor = resolver_spec_predictor(predictor)
     cfg = (cfg or SimConfig()).con(modo_pivote=pivot_mode)
     opts = {"data_dir": data_dir, "predictor": predictor, "model": model, "policy": policy,
             "cfg": _cfg_dict_a_config(cfg), "seed": seed, "randomize_predictor": randomize_predictor}
@@ -186,6 +191,7 @@ def evaluar(
             "nombre": getattr(pred, "nombre", type(pred).__name__),
             "cargado": getattr(pred, "cargado", None),
             "motivo_fallback": getattr(pred, "motivo_fallback", None),
+            "diagnostico": pred.diagnostico() if hasattr(pred, "diagnostico") else None,
         },
         "randomizacion_predictor": {"activada": randomize_predictor, "indexada_por_rollout": randomize_predictor},
         "seed": seed,
@@ -214,7 +220,8 @@ def _fmt(v: Optional[float], nd: int = 3) -> str:
 def imprimir_resumen(res: Dict[str, Any], out=sys.stdout) -> None:
     m = res["meta"]
     print(f"EvalRunner v{m['version']} | politica={m['politica']} pivote={m['modo_pivote']} "
-          f"predictor={m['predictor']['nombre']} | {m['n_rollouts']} rollouts {m['estratos']} | seed={m['seed']}", file=out)
+          f"predictor={m['predictor']['nombre']} truth={m['config']['truth']} | "
+          f"{m['n_rollouts']} rollouts {m['estratos']} | seed={m['seed']}", file=out)
     print(f"hash_resultados={m['hash_resultados']} | {m['tiempo_ejecucion_s']} s (workers={m['workers']})", file=out)
     print(f"{'metrica':<26}{'media':>10}   {'IC95':<22}" + "".join(f"{h[:9]:>10}" for h in m["estratos"]), file=out)
     for k in TITULARES:
@@ -273,6 +280,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--pivot-mode", choices=("active", "shadow", "off"), default="active")
     ap.add_argument("--predictor", default="tabla")
     ap.add_argument("--model", default=None)
+    ap.add_argument("--truth", choices=("campo", "pools"), default="pools")
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--bootstrap", type=int, default=2000)
@@ -299,7 +307,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     sets = _parse_set(a.set)
-    cfg = SimConfig().con(**sets) if sets else SimConfig()
+    sets["truth"] = a.truth
+    cfg = SimConfig().con(**sets)
     if a.events:
         cfg = cfg.con(eventos=_parse_events(a.events))
     res = evaluar(

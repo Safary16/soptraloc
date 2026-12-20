@@ -25,7 +25,9 @@ Ciclo de vida de un servicio (imp / expo), ejecutado por UN camion (par patente-
 from __future__ import annotations
 
 import heapq
+import json
 import math
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import SimConfig
@@ -138,6 +140,19 @@ class Engine:
             raise ValueError(f"modo_pivote invalido: {self.cfg.modo_pivote!r}")
         self.policy = policy
         self.predictor = predictor
+        self._nowcast_activo = False
+        nowcast_spec = os.environ.get("SOPTRALOC_SIM_NOWCAST", "").strip()
+        if nowcast_spec and nowcast_spec.lower() not in ("off", "0"):
+            from .nowcast import NowcastPredictor
+
+            if nowcast_spec.lower() == "on":
+                params: Dict[str, Any] = {}
+            else:
+                with open(nowcast_spec, encoding="utf-8") as fh:
+                    params = json.load(fh)
+            self.predictor = NowcastPredictor(predictor, **params)
+            self._nowcast_activo = True
+            self.m.info["creencia"] = "nowcast"
         self.guard = GuardRails(self.cfg)
         self.detector = Detector(self.cfg, self.guard)
         self.trace = trace
@@ -554,7 +569,29 @@ class Engine:
             return
         s = c.actual
         fase = c.fase
+        fase_inicio = c.fase_inicio
+        fase_origen = c.fase_origen
+        fase_destino = c.fase_destino
         now = self.t
+        observar = getattr(self.predictor, "observar", None)
+        if (observar is not None and fase != "espera" and not c.en_falla
+                and fase_inicio is not None):
+            from .planning import features
+
+            if fase in ("deadhead", "carry", "retorno"):
+                feats = features(
+                    fase, fase_inicio,
+                    origen=fase_origen, destino=fase_destino,
+                    servicio_id=s.id, tipo_mov=s.tipo_mov,
+                    conductor=c.conductor, patente=c.patente, dow=self.m.dow,
+                )
+            else:
+                feats = features(
+                    fase, fase_inicio, nodo=fase_origen,
+                    servicio_id=s.id, tipo_mov=s.tipo_mov,
+                    conductor=c.conductor, patente=c.patente, dow=self.m.dow,
+                )
+            observar(feats, real_min=now - fase_inicio, t=now)
         if c.en_falla:
             c.en_falla = False
             c.falla_desde = None
@@ -732,8 +769,11 @@ class Engine:
             "n_eta": len(eta_err),
             "gini_carga": _gini(cargas),
         }
-        return {"metricas": met, "bloqueos": dict(sorted(self.bloqueos.items())), "calib": calib,
-                "sugerencias": self.sugerencias, "traza": self.traza}
+        out = {"metricas": met, "bloqueos": dict(sorted(self.bloqueos.items())), "calib": calib,
+               "sugerencias": self.sugerencias, "traza": self.traza}
+        if self._nowcast_activo:
+            out["creencia"] = "nowcast"
+        return out
 
 
 def correr_rollout(mundo: Mundo, policy: Policy, predictor: TimePredictor, *,

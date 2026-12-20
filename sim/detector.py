@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 from math import sqrt
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from .config import SimConfig
 from .interfaces import Alerta, Cambio, Estado
