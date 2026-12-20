@@ -1,0 +1,15 @@
+{
+  "nombre": "punta_con_lluvia",
+  "titulo": "Punta con lluvia",
+  "descripcion": "Dia extremo de demanda y ruido. A las 08:15 la lluvia atasca el CD principal (+30 min), a las 09:00 entra un urgente, a las 16:30 un corte de ruta encarece todos los tramos en un 50% por dos horas y a las 17:15 se repite el atasco del CD. Mide si la politica prioriza bien en la punta y cuanta ventana sacrifica.",
+  "estrato": "extremo",
+  "seed": 3401,
+  "cfg": {},
+  "hasta": "23:00",
+  "eventos": [
+    {"hora": "08:15", "tipo": "atasco", "objetivo": "C39", "minutos": 30},
+    {"hora": "09:00", "tipo": "urgente", "objetivo": "C39", "minutos": 45},
+    {"hora": "16:30", "tipo": "corte", "duracion": 120, "magnitud": 0.5},
+    {"hora": "17:15", "tipo": "atasco", "objetivo": "C39", "minutos": 30}
+  ]
+}

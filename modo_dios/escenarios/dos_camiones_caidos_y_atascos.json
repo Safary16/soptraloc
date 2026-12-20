@@ -1,0 +1,15 @@
+{
+  "nombre": "dos_camiones_caidos_y_atascos",
+  "titulo": "Dos camiones caidos y atascos",
+  "descripcion": "A las 14:30 cae C07 (120 min) y a las 14:45 cae C08 (90 min): los dos venian con carga principal. A las 15:00 el CD principal se atasca 40 min y a las 16:30 el corredor CD->HUB suma 30 min. Es la prueba de fuego del re-pivote: si dos servicios criticos se topan, se incendian.",
+  "estrato": "normal",
+  "seed": 3620,
+  "cfg": {},
+  "hasta": "23:00",
+  "eventos": [
+    {"hora": "14:30", "tipo": "falla", "objetivo": "C07", "duracion": 120},
+    {"hora": "14:45", "tipo": "falla", "objetivo": "C08", "duracion": 90},
+    {"hora": "15:00", "tipo": "atasco", "objetivo": "C39", "minutos": 40},
+    {"hora": "16:30", "tipo": "atasco", "objetivo": "C39>HUB", "minutos": 30}
+  ]
+}

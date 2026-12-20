@@ -1,0 +1,16 @@
+{
+  "nombre": "cisne_negro",
+  "titulo": "Cisne negro",
+  "descripcion": "Tormenta perfecta: dia cisne negro (demanda y ruido al maximo, shock aleatorio de ruta) mas caos guionado. A las 10:30 huelga de cuatro camiones, a las 14:30 falla C08 por tres horas, a las 15:00 urgente, a las 16:00 atasco largo del CD y a las 18:00 el CD cierra 45 min. Aqui se ve quien aguanta y quien se incendia.",
+  "estrato": "cisne_negro",
+  "seed": 3502,
+  "cfg": {},
+  "hasta": "23:00",
+  "eventos": [
+    {"hora": "10:30", "tipo": "huelga", "camiones": ["C02", "C04", "C06", "C07"]},
+    {"hora": "14:30", "tipo": "falla", "objetivo": "C08", "duracion": 180},
+    {"hora": "15:00", "tipo": "urgente", "objetivo": "C10", "minutos": 45},
+    {"hora": "16:00", "tipo": "atasco", "objetivo": "C39", "minutos": 60},
+    {"hora": "18:00", "tipo": "cierre", "objetivo": "C39", "minutos": 45}
+  ]
+}
