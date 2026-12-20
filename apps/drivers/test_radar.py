@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 from unittest.mock import patch
 
+from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -15,6 +16,8 @@ from apps.programaciones.models import Programacion
 
 from .models import Driver, DriverLocation
 
+
+RADAR_TEST_TOKEN = "token-de-prueba-radar"
 
 SIMULATOR_STATE = {
     "t_min": 870,
@@ -36,6 +39,9 @@ SIMULATOR_STATE = {
 @override_settings(MAPBOX_API_KEY=None, RADAR_CONGESTION_MIN_SAMPLES=5)
 class RadarStateTests(TestCase):
     def setUp(self):
+        patcher = patch.dict(os.environ, {"SOPTRALOC_RADAR_READ_TOKEN": RADAR_TEST_TOKEN}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.now = timezone.now()
         self.cd = CD.objects.create(
             nombre="CD sintético radar",
@@ -81,9 +87,14 @@ class RadarStateTests(TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return str(path)
 
+    def radar_get(self, query, token=RADAR_TEST_TOKEN):
+        """GET al radar con el token de lectura (la via normal de acceso)."""
+        headers = {"HTTP_X_RADAR_TOKEN": token} if token else {}
+        return self.client.get(f"/api/radar/estado/{query}", **headers)
+
     @patch("apps.core.services.mapbox.requests.get")
     def test_db_usa_ultima_driverlocation_edad_geocerca_y_critico(self, http):
-        response = self.client.get("/api/radar/estado/?fuente=db")
+        response = self.radar_get("?fuente=db")
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertTrue(data["success"])
@@ -111,7 +122,7 @@ class RadarStateTests(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = self.private_file(directory, "estado.json", SIMULATOR_STATE)
             with patch.dict(os.environ, {"SOPTRALOC_RADAR_ESTADO_JSON": path}, clear=False):
-                response = self.client.get("/api/radar/estado/?fuente=archivo")
+                response = self.radar_get("?fuente=archivo")
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["t_min"], 870)
@@ -124,15 +135,19 @@ class RadarStateTests(TestCase):
         self.assertEqual(data["pivotes"], SIMULATOR_STATE["pivotes"])
 
     def test_fuente_archivo_sin_configurar_falla_de_forma_controlada(self):
-        with patch.dict(os.environ, {}, clear=True):
-            response = self.client.get("/api/radar/estado/?fuente=archivo")
+        with patch.dict(os.environ, {"SOPTRALOC_RADAR_READ_TOKEN": RADAR_TEST_TOKEN}, clear=True):
+            response = self.radar_get("?fuente=archivo")
         self.assertEqual(response.status_code, 503)
         self.assertFalse(response.json()["success"])
 
     def test_fuente_invalida_y_metodos_de_escritura_se_rechazan(self):
-        self.assertEqual(self.client.get("/api/radar/estado/?fuente=otra").status_code, 400)
-        self.assertEqual(self.client.post("/api/radar/estado/", {}).status_code, 405)
-        self.assertEqual(self.client.put("/api/radar/estado/", {}).status_code, 405)
+        self.assertEqual(self.radar_get("?fuente=otra").status_code, 400)
+        self.assertEqual(
+            self.client.post("/api/radar/estado/", {}, HTTP_X_RADAR_TOKEN=RADAR_TEST_TOKEN).status_code, 405
+        )
+        self.assertEqual(
+            self.client.put("/api/radar/estado/", {}, HTTP_X_RADAR_TOKEN=RADAR_TEST_TOKEN).status_code, 405
+        )
 
     def test_congestion_opcional_distingue_sondeo_de_prior(self):
         geojson = {
@@ -153,7 +168,7 @@ class RadarStateTests(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = self.private_file(directory, "congestion.json", geojson)
             with patch.dict(os.environ, {"SOPTRALOC_RADAR_CONGESTION_GEOJSON": path}, clear=False):
-                response = self.client.get("/api/radar/estado/?fuente=db")
+                response = self.radar_get("?fuente=db")
         self.assertEqual(response.status_code, 200)
         layer = response.json()["congestion"]
         self.assertTrue(layer["visible"])
@@ -170,7 +185,7 @@ class RadarStateTests(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "inexistente.json")
             with patch.dict(os.environ, {"SOPTRALOC_RADAR_ESTADO_JSON": path}, clear=False):
-                response = self.client.get("/api/radar/estado/?fuente=archivo")
+                response = self.radar_get("?fuente=archivo")
         self.assertEqual(response.status_code, 503)
         self.assertNotIn(path, response.content.decode())
 
@@ -181,3 +196,49 @@ class RadarStateTests(TestCase):
         self.assertIn("Seguimiento en Tiempo Real", content)
         self.assertIn("id=\"btn-radar\"", content)
         self.assertIn("SERVICIOS CRÍTICOS", content)
+
+
+class RadarAccesoTests(TestCase):
+    """El endpoint entrega conductor, patente y posición: exige credencial."""
+
+    def setUp(self):
+        patcher = patch.dict(os.environ, {}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ["SOPTRALOC_RADAR_READ_TOKEN"] = RADAR_TEST_TOKEN
+
+    def _negados(self, response):
+        self.assertIn(response.status_code, (401, 403), response.status_code)
+
+    def test_sin_credencial_se_rechaza(self):
+        self._negados(self.client.get("/api/radar/estado/?fuente=db"))
+
+    def test_token_incorrecto_se_rechaza(self):
+        self._negados(
+            self.client.get("/api/radar/estado/?fuente=db", HTTP_X_RADAR_TOKEN="equivocado")
+        )
+
+    def test_escritura_sin_credencial_no_alcanza_el_manipulador(self):
+        self._negados(self.client.post("/api/radar/estado/", {}))
+
+    def test_token_valido_autoriza_el_acceso(self):
+        response = self.client.get(
+            "/api/radar/estado/?fuente=db", HTTP_X_RADAR_TOKEN=RADAR_TEST_TOKEN
+        )
+        self.assertNotIn(response.status_code, (401, 403))
+
+    def test_sesion_autenticada_autoriza_el_acceso(self):
+        usuario = User.objects.create_user(username="radar-lectura", password="clave-de-prueba")
+        self.client.force_login(usuario)
+        response = self.client.get("/api/radar/estado/?fuente=db")
+        self.assertNotIn(response.status_code, (401, 403))
+
+    def test_flag_anonimo_permite_probar_sin_credenciales(self):
+        with patch.dict(os.environ, {"SOPTRALOC_RADAR_ALLOW_ANON": "1"}, clear=False):
+            response = self.client.get("/api/radar/estado/?fuente=db")
+        self.assertNotIn(response.status_code, (401, 403))
+
+    def test_el_rechazo_no_filtra_el_valor_del_token(self):
+        response = self.client.get("/api/radar/estado/?fuente=db", HTTP_X_RADAR_TOKEN="equivocado")
+        self.assertNotIn(RADAR_TEST_TOKEN, response.content.decode())
+
