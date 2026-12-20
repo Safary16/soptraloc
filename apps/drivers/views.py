@@ -10,6 +10,8 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 
+from apps.core.permissions import LeePII
+
 from .models import Driver, DriverLocation
 from .serializers import (
     DriverSerializer, DriverDetailSerializer, DriverListSerializer,
@@ -89,9 +91,18 @@ class DriverViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_permissions(self):
-        """Lecturas operativas públicas; datos privados y mutaciones, restringidos."""
-        if self.action in {'list', 'active_locations', 'verify_patente'}:
+        """Lecturas operativas publicas; PII de conductores y mutaciones, restringidos.
+
+        `active_locations` entrega nombre + patente + posicion, asi que deja de
+        ser publica (condicion de Seba, 20-12-2026). `list` y `verify_patente`
+        siguen abiertos: `verify_patente` es el ingreso de la app nativa del
+        conductor. Queda pendiente de decision del dueno cerrar `list`
+        (serializador con RUT y telefono) y los analizos de `apps/core`.
+        """
+        if self.action in {'list', 'verify_patente'}:
             classes = [AllowAny]
+        elif self.action == 'active_locations':
+            classes = [LeePII]
         elif self.action in {
             'create', 'update', 'partial_update', 'destroy', 'import_excel',
             'reset_entregas_diarias', 'reset_access',
@@ -244,12 +255,13 @@ class DriverViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN
             )
     
-    @action(detail=False, methods=['get'], permission_classes=[AllowAny])
+    @action(detail=False, methods=['get'], permission_classes=[LeePII])
     def active_locations(self, request):
         """
-        Obtener ubicaciones de conductores activos (últimos 30 minutos)
+        Obtener ubicaciones de conductores activos (ultimos 30 minutos)
         
         GET /api/drivers/active_locations/
+        Necesita sesion, JWT o el token de lectura (ver apps/core/permissions.py).
         """
         time_threshold = timezone.now() - timedelta(minutes=30)
         

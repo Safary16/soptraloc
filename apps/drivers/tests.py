@@ -164,6 +164,9 @@ class DriverGPSTrackingTests(APITestCase):
         self.driver.save()
         
         url = reverse('driver-active-locations')
+        # active_locations ahora pide credencial (entrega nombre, patente y
+        # posicion); este test va de filtrado, no de acceso.
+        self.client.force_login(self.user)
         response = self.client.get(url)
         
         self.assertEqual(response.status_code, 200)
@@ -179,6 +182,7 @@ class DriverGPSTrackingTests(APITestCase):
         self.driver.save()
         
         url = reverse('driver-active-locations')
+        self.client.force_login(self.user)
         response = self.client.get(url)
         
         self.assertEqual(response.status_code, 200)

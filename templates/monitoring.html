@@ -432,8 +432,18 @@ function iniciarRutaManual(btn){
 /* ---------- Conductores en el mapa ---------- */
 function loadDrivers(){
     fetch('/api/drivers/active_locations/')
-        .then(r=>r.json())
-        .then(data=>{ drivers=data; renderDrivers(); updateMap(); })
+        .then(r=>{
+            if(r.status===401||r.status===403){
+                // Antes esto quedaba silencioso y la pantalla decia "no hay
+                // conductores activos", que es mentira: faltaba credencial.
+                drivers=[];
+                const cont=document.getElementById('drivers-list');
+                if(cont) cont.innerHTML='<p class="empty-note">Ubicaciones protegidas: inicia sesión o usa el token de lectura.</p>';
+                return null;
+            }
+            return r.json();
+        })
+        .then(data=>{ if(!data) return; drivers=data; renderDrivers(); updateMap(); })
         .catch(()=>{});
 }
 
