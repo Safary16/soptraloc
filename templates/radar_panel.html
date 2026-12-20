@@ -1,0 +1,256 @@
+<style>
+#radar-shell{display:none;height:calc(100vh - 68px);background:#111827;color:#1f2937}
+.radar-toolbar{min-height:58px;padding:8px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#172033;color:#fff;border-bottom:1px solid #334155}
+.radar-toolbar label{font-size:12px;user-select:none}.radar-toolbar select{border:0;border-radius:5px;padding:5px;font-size:12px}
+.radar-filter{display:flex;align-items:center;gap:4px;padding:4px 7px;background:#25324a;border-radius:5px}
+.radar-body{height:calc(100% - 58px);display:flex;min-height:0}.radar-sidebar{width:350px;max-width:42vw;background:#fff;overflow-y:auto;padding:12px;box-shadow:2px 0 10px #0003;z-index:2}
+.radar-map-wrap{flex:1;position:relative;min-width:0}#radar-map{position:absolute;inset:0}
+.radar-summary{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:10px}.radar-kpi{border-radius:7px;background:#f1f5f9;padding:6px;text-align:center;font-size:11px}.radar-kpi b{display:block;font-size:18px}
+.radar-section-title{font-size:12px;font-weight:800;text-transform:uppercase;color:#772953;border-bottom:1px solid #e5e7eb;padding:8px 0 5px;margin-top:9px}
+.radar-service{padding:8px;margin:6px 0;border-left:5px solid #9ca3af;border-radius:6px;background:#f8fafc;cursor:pointer;font-size:12px}.radar-service:hover{outline:2px solid #94a3b8}.radar-service.critico{background:#fee2e2;border:2px solid #dc2626;border-left-width:6px}
+.radar-service.verde{border-left-color:#16a34a}.radar-service.ambar{border-left-color:#d97706}.radar-service.rojo{border-left-color:#dc2626}
+.radar-detail{font-size:12px;line-height:1.55;background:#f8fafc;border-radius:7px;padding:9px;white-space:normal;overflow-wrap:anywhere}.radar-detail dl{display:grid;grid-template-columns:110px 1fr;gap:3px;margin:0}.radar-detail dt{font-weight:700}.radar-detail dd{margin:0}
+.radar-legend{position:absolute;left:12px;bottom:14px;z-index:1;max-width:310px;background:#fffffff0;border-radius:8px;padding:9px 11px;box-shadow:0 2px 10px #0004;font-size:11px;line-height:1.55}
+.radar-legend i{display:inline-block;width:11px;height:11px;border-radius:2px;margin:0 4px 0 7px}.radar-legend i:first-child{margin-left:0}
+.radar-status{font-size:11px;color:#cbd5e1}.radar-error{color:#fecaca;font-size:12px;width:100%;display:none}.radar-cache{font-size:10px;color:#64748b;margin-top:6px}
+.radar-marker{display:grid;place-items:center;width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 1px 6px #0007;color:#fff;font-size:13px;background:#2563eb;cursor:pointer}.radar-marker>span{transform:rotate(45deg)}
+.radar-marker.service{border-radius:5px;transform:none;background:#64748b}.radar-marker.service>span{transform:none}.radar-marker.verde{background:#16a34a}.radar-marker.ambar{background:#d97706}.radar-marker.rojo{background:#dc2626}.radar-marker.stale{opacity:.55;border-style:dashed}.radar-marker.falla{background:#111827;border-color:#ef4444}
+.radar-critical{animation:radar-alarm .75s steps(2,end) infinite!important;box-shadow:0 0 0 4px #ef444455,0 0 16px #ef4444!important}
+@keyframes radar-alarm{50%{opacity:.22}}
+.radar-event{padding:5px 0;border-bottom:1px solid #e5e7eb;font-size:11px}.radar-muted{color:#64748b;font-size:11px}.radar-critical-banner{font-weight:900;color:#b91c1c;font-size:12px;margin:7px 0;animation:radar-alarm 1s steps(2,end) infinite}
+@media(max-width:800px){.radar-sidebar{width:290px;max-width:54vw}.radar-toolbar{gap:5px}.radar-legend{max-width:240px}}
+@media(prefers-reduced-motion:reduce){.radar-critical,.radar-critical-banner{animation:none!important}}
+</style>
+
+<div id="radar-shell" aria-label="Radar de la torre de control">
+    <div class="radar-toolbar">
+        <strong><i class="fas fa-tower-broadcast"></i> RADAR</strong>
+        <label>Fuente
+            <select id="radar-fuente"><option value="db">Base de datos</option><option value="archivo">Simulador</option></select>
+        </label>
+        <label class="radar-filter"><input type="checkbox" id="radar-filtro-criticos"> Críticos</label>
+        <label class="radar-filter"><input type="checkbox" id="radar-filtro-expo"> EXPO</label>
+        <label class="radar-filter"><input type="checkbox" id="radar-filtro-falla"> En falla</label>
+        <label id="radar-congestion-control" class="radar-filter" style="display:none"><input type="checkbox" id="radar-congestion-toggle" checked> Congestión</label>
+        <label>Polling
+            <select id="radar-poll"><option value="5000">5 s</option><option value="15000" selected>15 s</option><option value="30000">30 s</option><option value="0">Pausado</option></select>
+        </label>
+        <button id="radar-refresh" class="btn btn-light btn-sm" type="button"><i class="fas fa-rotate"></i> Actualizar</button>
+        <span id="radar-status" class="radar-status">Conectando…</span>
+        <span id="radar-error" class="radar-error" role="alert"></span>
+    </div>
+    <div class="radar-body">
+        <aside class="radar-sidebar">
+            <div id="radar-summary" class="radar-summary"></div>
+            <div id="radar-critical-banner" class="radar-critical-banner" style="display:none">⚠ SERVICIOS CRÍTICOS — prioridad absoluta</div>
+            <div id="radar-coverage" class="radar-muted"></div>
+            <div id="radar-cache" class="radar-cache"></div>
+            <div class="radar-section-title">Detalle seleccionado</div>
+            <div id="radar-detail" class="radar-detail">Selecciona un camión, servicio o sector.</div>
+            <div class="radar-section-title">Servicios del plan</div>
+            <div id="radar-services"></div>
+            <div class="radar-section-title">Eventos y pivotes</div>
+            <div id="radar-events" class="radar-muted">Sin eventos en esta fuente.</div>
+        </aside>
+        <div class="radar-map-wrap">
+            <div id="radar-map"></div>
+            <div class="radar-legend"><b>Leyenda</b><br>
+                <i style="background:#16a34a"></i>En ventana <i style="background:#d97706"></i>Margen ≤15 min / sin ETA <i style="background:#dc2626"></i>Riesgo o crítico<br>
+                <i style="background:#2563eb"></i>Camión <i style="background:#64748b"></i>Servicio <i style="border:2px dashed #2563eb;background:#5b8cff55"></i>Geocerca<br>
+                <b>Rojo parpadeante = crítico.</b> GPS atenuado = dato obsoleto.<br>
+                Congestión: azul = expedita; rojo = lenta. <b>Gris = prior sin sondeo suficiente, no una velocidad medida.</b>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+(function(){
+    if (urlParams.get('radar') !== '1') return;
+    const legacyContainer=document.querySelector('.container-fluid');
+    const legacyRefresh=document.getElementById('refresh-indicator');
+    const legacyToggle=document.getElementById('toggle-sidebar-btn');
+    if(legacyContainer) legacyContainer.style.display='none';
+    if(legacyRefresh) legacyRefresh.style.display='none';
+    if(legacyToggle) legacyToggle.style.display='none';
+    document.getElementById('radar-shell').style.display='block';
+    document.getElementById('header-titulo').textContent='Radar de la Torre de Control';
+    document.getElementById('header-sub').textContent='Lectura operacional · fuente intercambiable · sin escrituras';
+    const radarModeButton=document.getElementById('btn-radar');
+    radarModeButton.href='?';
+    radarModeButton.innerHTML='<i class="fas fa-satellite-dish"></i> Monitoreo';
+
+    let radarMap=null, radarMapReady=false, radarState=null, radarLoading=false, radarTimer=null, radarHasFit=false;
+    let radarMarkers=[];
+    const sourceSelect=document.getElementById('radar-fuente');
+    sourceSelect.value=urlParams.get('fuente')==='archivo'?'archivo':'db';
+
+    function source(id){ return radarMap && radarMap.getSource(id); }
+    function setGeoJSON(id,data){
+        if(!radarMapReady) return;
+        if(!source(id)) radarMap.addSource(id,{type:'geojson',data:data});
+        else source(id).setData(data);
+    }
+    function emptyFC(){return {type:'FeatureCollection',features:[]};}
+    function addLayers(){
+        setGeoJSON('radar-congestion',emptyFC());
+        setGeoJSON('radar-geocercas',emptyFC());
+        if(radarMapReady && !radarMap.getLayer('radar-congestion-fill')){
+            radarMap.addLayer({id:'radar-congestion-fill',type:'fill',source:'radar-congestion',paint:{
+                'fill-color':['case',['boolean',['get','_radar_has_data'],false],
+                    ['interpolate',['linear'],['coalesce',['get','_radar_speed'],0],10,'#b91c1c',30,'#f59e0b',50,'#22c55e',75,'#2563eb'],'#9ca3af'],
+                'fill-opacity':['case',['boolean',['get','_radar_has_data'],false],0.48,0.28]
+            }});
+            radarMap.addLayer({id:'radar-congestion-line',type:'line',source:'radar-congestion',paint:{'line-color':'#475569','line-width':0.5,'line-opacity':0.65}});
+            radarMap.on('click','radar-congestion-fill',function(ev){
+                if(ev.features && ev.features[0]) showCongestion(ev.features[0].properties);
+            });
+        }
+        if(radarMapReady && !radarMap.getLayer('radar-geocerca-fill')){
+            radarMap.addLayer({id:'radar-geocerca-fill',type:'fill',source:'radar-geocercas',paint:{'fill-color':'#3b82f6','fill-opacity':0.09}});
+            radarMap.addLayer({id:'radar-geocerca-line',type:'line',source:'radar-geocercas',paint:{'line-color':'#2563eb','line-width':2,'line-dasharray':[2,1]}});
+            radarMap.addLayer({id:'radar-geocerca-label',type:'symbol',source:'radar-geocercas',layout:{'text-field':['get','nombre'],'text-size':11,'text-offset':[0,-1]},paint:{'text-color':'#1e3a8a','text-halo-color':'#fff','text-halo-width':1}});
+        }
+    }
+    function initMap(){
+        radarMap=new mapboxgl.Map({container:'radar-map',style:'mapbox://styles/mapbox/streets-v12',center:[-70.6483,-33.4569],zoom:10});
+        radarMap.addControl(new mapboxgl.NavigationControl());
+        radarMap.on('load',function(){radarMapReady=true;addLayers();renderRadar();});
+    }
+    function filteredServices(){
+        if(!radarState) return [];
+        const critical=document.getElementById('radar-filtro-criticos').checked;
+        const expo=document.getElementById('radar-filtro-expo').checked;
+        const failure=document.getElementById('radar-filtro-falla').checked;
+        return radarState.servicios.filter(s=>(!critical||s.critico)&&(!expo||s.expo)&&(!failure||s.en_falla));
+    }
+    function filteredTrucks(services){
+        if(!radarState) return [];
+        const critical=document.getElementById('radar-filtro-criticos').checked;
+        const expo=document.getElementById('radar-filtro-expo').checked;
+        const failure=document.getElementById('radar-filtro-falla').checked;
+        return radarState.camiones.filter(t=>{
+            if(failure && t.estado!=='falla' && !t.en_falla) return false;
+            if(!critical&&!expo) return true;
+            return services.some(s=>String(s.camion)===String(t.id));
+        });
+    }
+    function addMarker(kind,item,risk){
+        if(item.lat===null||item.lat===undefined||item.lng===null||item.lng===undefined) return;
+        const coords=[Number(item.lng),Number(item.lat)];
+        if(!Number.isFinite(coords[0])||!Number.isFinite(coords[1])) return;
+        const el=document.createElement('div');
+        const critical=kind==='service'&&item.critico&&item.estado!=='entregado';
+        const truckCritical=kind==='truck'&&radarState.servicios.some(s=>String(s.camion)===String(item.id)&&s.critico&&s.estado!=='entregado');
+        let classes='radar-marker '+kind+' '+(risk||'');
+        if(kind==='truck'&&item.dato_obsoleto) classes+=' stale';
+        if(kind==='truck'&&(item.estado==='falla'||item.en_falla)) classes+=' falla';
+        if(critical||truckCritical) classes+=' radar-critical';
+        el.className=classes;
+        el.innerHTML='<span>'+(kind==='truck'?'🚚':'◆')+'</span>';
+        el.setAttribute('aria-label',kind==='truck'?'Camión '+item.id:'Servicio '+item.id);
+        el.addEventListener('click',function(ev){ev.stopPropagation();kind==='truck'?showTruck(item):showService(item);});
+        const marker=new mapboxgl.Marker(el).setLngLat(coords).addTo(radarMap);
+        radarMarkers.push(marker);
+        return marker;
+    }
+    function definitionRows(rows){
+        return '<dl>'+rows.filter(row=>row[1]!==null&&row[1]!==undefined&&row[1]!=='').map(row=>'<dt>'+e(row[0])+'</dt><dd>'+e(row[1])+'</dd>').join('')+'</dl>';
+    }
+    function showService(s){
+        document.getElementById('radar-detail').innerHTML='<b>'+(s.critico?'🔥 CRÍTICO · ':'')+'Servicio '+e(s.id)+'</b>'+definitionRows([
+            ['Destino',s.destino],['Estado',s.estado],['Riesgo',s.riesgo_color+' · '+(s.riesgo&&s.riesgo.motivo)],
+            ['Camión',s.camion],['Conductor',s.conductor],['Patente',s.patente],['Ventana',s.ventana_iso?s.ventana_iso.join(' → '):(s.ventana||[]).join('–')+' min'],
+            ['ETA',s.eta_timestamp||s.eta_min],['EXPO',s.expo?'Sí':'No'],['En falla',s.en_falla?'Sí':'No']
+        ]);
+    }
+    function showTruck(t){
+        const service=radarState.servicios.find(s=>String(s.id)===String(t.servicio));
+        document.getElementById('radar-detail').innerHTML='<b>Camión '+e(t.id)+'</b>'+definitionRows([
+            ['Conductor',t.nombre],['Patente',t.patente],['Estado',t.estado],['Servicio',t.servicio],
+            ['Antigüedad GPS',t.antiguedad_min===null?'reloj simulado':t.antiguedad_min+' min'],
+            ['Dato obsoleto',t.dato_obsoleto?'Sí':'No'],['Último dato',t.timestamp],['Precisión',t.accuracy_m],
+            ['Factor',t.factor],['Riesgo servicio',service?service.riesgo_color:null]
+        ]);
+    }
+    function showCongestion(p){
+        document.getElementById('radar-detail').innerHTML='<b>Sector de congestión</b>'+definitionRows([
+            ['Cobertura',p._radar_coverage_text],['Origen del valor',p._radar_value_source],
+            ['Velocidad usada',p._radar_speed===null?'sin dato observado (prior)':p._radar_speed+' km/h'],
+            ['Velocidad cruda agregada',p._radar_speed_raw===null?'No disponible':p._radar_speed_raw+' km/h'],
+            ['Muestras',p._radar_samples],['Sector',p.h3||p.cell||p.id||'sin identificador']
+        ]);
+    }
+    function renderSummary(){
+        const r=radarState.resumen||{};
+        const cards=[['🚚',r.camiones,'camiones'],['🔥',r.servicios_criticos,'críticos'],['⚠',r.riesgo_rojo,'rojos'],[' amber ',r.riesgo_ambar,'ámbar'],['✓',r.riesgo_verde,'verdes'],['⌛',r.gps_obsoletos,'GPS obsoletos']];
+        document.getElementById('radar-summary').innerHTML=cards.map(c=>'<div class="radar-kpi"><b>'+Number(c[1]||0)+'</b>'+e(c[2])+'</div>').join('');
+        document.getElementById('radar-critical-banner').style.display=(r.servicios_criticos||0)>0?'block':'none';
+        const cache=radarState.mapbox_cache||{};
+        document.getElementById('radar-cache').textContent='Mapbox server-side: '+Number(cache.llamadas_reales||0)+' HTTP · '+Number(cache.servidas_cache||0)+' caché · '+Number(cache.hit_rate_pct||0)+'% hit rate';
+        const layer=radarState.congestion||{disponible:false};
+        document.getElementById('radar-congestion-control').style.display=layer.visible?'flex':'none';
+        if(layer.cobertura){
+            const c=layer.cobertura;
+            document.getElementById('radar-coverage').textContent='Cobertura de sondeo: '+c.sectores_observados+'/'+c.sectores_totales+' sectores ('+c.porcentaje_observado+'%). '+c.sectores_prior+' gris = prior explícito.';
+        }else if(layer.error){document.getElementById('radar-coverage').textContent='Congestión no disponible: '+layer.error;}
+        else{document.getElementById('radar-coverage').textContent='';}
+    }
+    function renderEvents(){
+        const events=(radarState.eventos||[]).map(x=>'Evento '+x.tipo+' · '+x.objetivo+' · t='+x.t_min+' · '+x.origen);
+        const pivots=(radarState.pivotes||[]).map(x=>'Pivote '+x.servicio+': '+x.de+' → '+x.a+' · t='+x.t_min);
+        const items=events.concat(pivots);
+        document.getElementById('radar-events').innerHTML=items.length?items.map(x=>'<div class="radar-event">'+e(x)+'</div>').join(''):'Sin eventos en esta fuente.';
+    }
+    function renderRadar(){
+        if(!radarState) return;
+        renderSummary();renderEvents();
+        const services=filteredServices(),trucks=filteredTrucks(services);
+        const rank={rojo:0,ambar:1,verde:2};
+        services.sort((a,b)=>(Number(b.critico)-Number(a.critico))||((rank[a.riesgo_color]??3)-(rank[b.riesgo_color]??3)));
+        document.getElementById('radar-services').innerHTML=services.length?services.map(s=>'<div class="radar-service '+e(s.riesgo_color)+(s.critico?' critico radar-critical-banner':'')+'" data-service="'+escAttr(s.id)+'"><b>'+ (s.critico?'🔥 ':'')+e(s.id)+' · '+e(s.destino)+'</b><br>'+e(s.estado)+' · camión '+e(s.camion||'sin asignar')+'<br>ventana '+e((s.ventana||[]).join('–'))+' · ETA '+e(s.eta_min??'—')+'</div>').join(''):'<p class="radar-muted">Ningún servicio cumple los filtros.</p>';
+        document.querySelectorAll('[data-service]').forEach(el=>el.addEventListener('click',function(){const s=radarState.servicios.find(x=>String(x.id)===el.dataset.service);if(s)showService(s);}));
+        if(!radarMapReady) return;
+        addLayers();
+        setGeoJSON('radar-geocercas',radarState.geocercas||emptyFC());
+        const layer=radarState.congestion||{};
+        setGeoJSON('radar-congestion',layer.visible?layer.geojson:emptyFC());
+        const visible=document.getElementById('radar-congestion-toggle').checked&&layer.visible?'visible':'none';
+        ['radar-congestion-fill','radar-congestion-line'].forEach(id=>{if(radarMap.getLayer(id))radarMap.setLayoutProperty(id,'visibility',visible);});
+        radarMarkers.forEach(m=>m.remove());radarMarkers=[];
+        services.forEach(s=>addMarker('service',s,s.riesgo_color));
+        trucks.forEach(t=>{const related=radarState.servicios.find(s=>String(s.id)===String(t.servicio));addMarker('truck',t,related?related.riesgo_color:'');});
+        if(!radarHasFit){
+            const bounds=new mapboxgl.LngLatBounds();
+            services.concat(trucks).forEach(x=>{if(x.lat!==null&&x.lat!==undefined&&x.lng!==null&&x.lng!==undefined&&Number.isFinite(Number(x.lat))&&Number.isFinite(Number(x.lng)))bounds.extend([Number(x.lng),Number(x.lat)]);});
+            if(!bounds.isEmpty()){radarMap.fitBounds(bounds,{padding:65,maxZoom:13});radarHasFit=true;}
+        }
+    }
+    async function loadRadar(){
+        if(radarLoading) return;
+        radarLoading=true;
+        const button=document.getElementById('radar-refresh');button.disabled=true;
+        const error=document.getElementById('radar-error');error.style.display='none';
+        document.getElementById('radar-status').textContent='Actualizando…';
+        try{
+            const response=await fetch('/api/radar/estado/?fuente='+encodeURIComponent(sourceSelect.value),{headers:{'Accept':'application/json'},cache:'no-store'});
+            const data=await response.json();
+            if(!response.ok||!data.success) throw new Error(data.error||'No fue posible obtener el radar');
+            radarState=data;renderRadar();
+            document.getElementById('radar-status').textContent=data.fuente+' · '+data.hora+' · actualizado '+new Date().toLocaleTimeString();
+        }catch(err){error.textContent=err.message;error.style.display='block';document.getElementById('radar-status').textContent='Error; se conserva el último estado';}
+        finally{radarLoading=false;button.disabled=false;}
+    }
+    function configurePolling(){
+        if(radarTimer){clearInterval(radarTimer);radarTimer=null;}
+        const interval=Number(document.getElementById('radar-poll').value);
+        if(interval>0&&!document.hidden) radarTimer=setInterval(loadRadar,interval);
+    }
+    ['radar-filtro-criticos','radar-filtro-expo','radar-filtro-falla','radar-congestion-toggle'].forEach(id=>document.getElementById(id).addEventListener('change',renderRadar));
+    sourceSelect.addEventListener('change',function(){radarHasFit=false;radarState=null;radarMarkers.forEach(m=>m.remove());radarMarkers=[];loadRadar();});
+    document.getElementById('radar-poll').addEventListener('change',configurePolling);
+    document.getElementById('radar-refresh').addEventListener('click',loadRadar);
+    document.addEventListener('visibilitychange',function(){configurePolling();if(!document.hidden)loadRadar();});
+    window.addEventListener('load',function(){initMap();loadRadar();configurePolling();});
+})();
+</script>

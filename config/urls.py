@@ -12,6 +12,7 @@ import os
 
 # Import viewsets
 from apps.drivers.views import DriverViewSet, driver_login, driver_logout, driver_dashboard, monitoring
+from apps.drivers.radar_views import radar_estado
 from apps.containers.views import ContainerViewSet
 from apps.programaciones.views import ProgramacionViewSet
 from apps.notifications.views import NotificationViewSet
@@ -81,6 +82,7 @@ urlpatterns = [
     path('api/token/verify/', TokenVerifyView.as_view(), name='token_verify'),
     
     # API Analytics and Stats
+    path('api/radar/estado/', radar_estado, name='radar_estado'),
     path('api/dashboard/stats/', dashboard_stats, name='dashboard_stats'),
     path('api/dashboard/alertas/', dashboard_alertas, name='dashboard_alertas'),
     path('api/dashboard/operativo/', dashboard_operativo, name='dashboard_operativo'),
