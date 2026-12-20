@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from functools import wraps
 from typing import Any
 
 from django.conf import settings
@@ -66,3 +67,36 @@ def mascarar_anonimo(datos: dict, *, campos: tuple[str, ...] = CAMPOS_IDENTIDAD)
                 mascarar_anonimo(item, campos=campos) if isinstance(item, dict) else item for item in valor
             ]
     return salida
+
+
+# Campos de identidad que pueden aparecer en payloads agregados. No se incluye
+# "nombre" a secas: en esos payloads tambien viajan nombres de CD y contenedor,
+# que no son identidad de persona.
+CAMPOS_PII_GENERICOS = (
+    "rut", "telefono", "driver_nombre", "driver_patente",
+    "conductor_nombre", "nombre_conductor", "conductor", "driver",
+)
+
+
+def anon_seguro(vid):
+    """Decora una vista API: si la lectura es anonima, mascara la identidad.
+
+    Fail-closed: si la respuesta no trae `.data` util, se devuelve tal cual.
+    Las escrituras no se mascara nunca (solo afecta la representacion).
+    """
+
+    @wraps(vid)
+    def envuelto(request, *args, **kwargs):
+        respuesta = vid(request, *args, **kwargs)
+        datos = getattr(respuesta, "data", None)
+        if datos is not None and not puede_ver_pii(request):
+            if isinstance(datos, dict):
+                respuesta.data = mascarar_anonimo(datos, campos=CAMPOS_PII_GENERICOS)
+            elif isinstance(datos, list):
+                respuesta.data = [
+                    mascarar_anonimo(x, campos=CAMPOS_PII_GENERICOS) if isinstance(x, dict) else x
+                    for x in datos
+                ]
+        return respuesta
+
+    return envuelto

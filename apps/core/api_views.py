@@ -14,6 +14,7 @@ from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
 from rest_framework.response import Response
+from apps.core.anon_read import anon_seguro
 from django.utils import timezone
 from datetime import timedelta
 from django.db.models import Avg, Count, F, Q
@@ -187,6 +188,7 @@ def dashboard_alertas(request):
 
 
 @api_view(['GET'])
+@anon_seguro
 @permission_classes([IsAuthenticatedOrReadOnly])
 def analytics_conductores(request):
     """
@@ -362,6 +364,7 @@ def analytics_tendencias(request):
 
 
 @api_view(['GET'])
+@anon_seguro
 @permission_classes([IsAuthenticatedOrReadOnly])
 def operaciones_diarias(request):
     """
