@@ -60,6 +60,7 @@ def synthetic_trips(n: int = 720) -> list[TripRecord]:
             viaje_min=viaje,
             estadia_min=estadia,
             cola_cd_60=queue,
+            cola_cd_60_salida=queue,
         ))
     return records
 
@@ -93,8 +94,13 @@ def test_p90_coverage_and_temporal_holdout(artifact: ModelArtifact) -> None:
 def test_registry_round_trip_and_aliases(artifact: ModelArtifact, tmp_path) -> None:
     registry = ModelRegistry(tmp_path / "external-model-registry")
     first = registry.save(artifact, version="synthetic_v1", alias="challenger")
-    registry.promote(first, "champion")
-    loaded = registry.load("champion")
+    # La puerta trasera a champion está cerrada (gobierno 20-12): ni promote ni save.
+    with pytest.raises(PermissionError):
+        registry.promote(first, "champion")
+    with pytest.raises(PermissionError):
+        registry.save(artifact, version="synthetic_v0", alias="champion")
+    assert "synthetic_v0" not in registry.list_versions()
+    loaded = registry.load(first)
     test_rows = synthetic_trips()[artifact.metadata["split"]["test_start_index"]:]
     for target in ("viaje_min", "estadia_min"):
         expected = artifact.predict_records(test_rows, target)
@@ -102,7 +108,9 @@ def test_registry_round_trip_and_aliases(artifact: ModelArtifact, tmp_path) -> N
         np.testing.assert_allclose(expected[0], actual[0], rtol=0.0, atol=1e-10)
         np.testing.assert_allclose(expected[1], actual[1], rtol=0.0, atol=1e-10)
     registry.save(artifact, version="synthetic_v2", alias="challenger")
-    assert registry.resolve("champion") == "synthetic_v1"
+    assert registry.current_champion() is None
+    with pytest.raises(FileNotFoundError):
+        registry.resolve("champion")
     assert registry.resolve("challenger") == "synthetic_v2"
     assert registry.list_versions() == ["synthetic_v1", "synthetic_v2"]
     assert all((tmp_path / "external-model-registry" / "versions" / first).iterdir())
@@ -130,7 +138,7 @@ def test_predictor_satisfies_protocols(artifact: ModelArtifact) -> None:
         assert p90 >= p50_2 == p50
 
 
-def test_queue_counts_distinct_trucks_within_plus_minus_60() -> None:
+def test_queue_counts_only_past_arrivals_of_other_trucks() -> None:
     base = datetime(2026, 2, 1, 8, 0)
 
     def rec(truck: str, minute: int, destination: str = "SYN-CD") -> TripRecord:
@@ -145,7 +153,10 @@ def test_queue_counts_distinct_trucks_within_plus_minus_60() -> None:
     result = add_queue_features([
         rec("SYN-T1", 0), rec("SYN-T2", 30), rec("SYN-T3", 120), rec("SYN-T4", 15, "SYN-OTHER")
     ])
-    assert [row.cola_cd_60 for row in result] == [1, 1, 0, 0]
+    # Estadía (t = llegada): T1 ya no cuenta a T2, que llegó DESPUÉS (la versión ±60 daba 1).
+    assert [row.cola_cd_60 for row in result] == [0, 1, 0, 0]
+    # Viaje (t = salida, 20 min antes): T2 sale a los 10 y T1 llegó a los 0 -> 1.
+    assert [row.cola_cd_60_salida for row in result] == [0, 1, 0, 0]
 
 
 def test_eval_holdout_and_reliability(artifact: ModelArtifact) -> None:
