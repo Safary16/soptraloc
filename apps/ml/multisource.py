@@ -7,6 +7,7 @@ la geocerca usada por GPS. Nunca se escriben nombres crudos en la salida.
 from __future__ import annotations
 
 import csv
+import math
 import os
 import re
 from collections import Counter, defaultdict
@@ -15,7 +16,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .features import TripRecord, add_queue_features, load_trips_csv, parse_datetime
+from .features import (
+    MIN_RESOLUCION_MIN,
+    UMBRALES_LARGOS_REPORTE_MIN,
+    TripRecord,
+    add_queue_features,
+    load_trips_csv,
+    parse_datetime,
+)
 
 Pseudonym = Callable[[str], str]
 SERVICE_FORMATS = {"single", "bi"}
@@ -95,11 +103,22 @@ def _optional_datetime(value: Any) -> datetime | None:
     return parse_datetime(value)
 
 
-def _optional_float(value: Any) -> float | None:
+def _optional_float(value: Any, stats: Counter[str] | None = None, name: str = "target") -> float | None:
+    """Duración opcional. Sin tope superior: una estadía larga válida se conserva.
+
+    Solo devuelve ``None`` por vacío o por integridad (no finita, bajo la
+    resolución de medición), y en ese caso lo cuenta en ``stats``. Antes,
+    todo valor fuera de [1, 1440] desaparecía como "target ausente" sin rastro.
+    """
     if value is None or not str(value).strip():
         return None
     number = float(value)
-    if not (1.0 <= number <= 1440.0):
+    counter = stats if stats is not None else Counter()
+    if not math.isfinite(number):
+        counter[f"{name}_no_finito"] += 1
+        return None
+    if number < MIN_RESOLUCION_MIN:
+        counter[f"{name}_bajo_resolucion"] += 1
         return None
     return number
 
@@ -179,8 +198,8 @@ def _load_single(
             stats["mapped_geocerca"] += 1
         try:
             arrival = _optional_datetime(row.get("llegada_cd"))
-            travel = _optional_float(row.get("viaje_min"))
-            dwell = _optional_float(row.get("estadia_cd_min"))
+            travel = _optional_float(row.get("viaje_min"), stats, "viaje_min")
+            dwell = _optional_float(row.get("estadia_cd_min"), stats, "estadia_min")
             rec = _service_record(
                 row,
                 resolver=resolver,
@@ -220,9 +239,9 @@ def _load_bi(
         try:
             arrival_santiago = _optional_datetime(row.get("llegada_santiago"))
             arrival_cd = _optional_datetime(row.get("llegada_cd"))
-            first = _optional_float(row.get("tramo1_min"))
-            second = _optional_float(row.get("tramo2_min"))
-            dwell = _optional_float(row.get("estadia_cd_min"))
+            first = _optional_float(row.get("tramo1_min"), stats, "tramo1_min")
+            second = _optional_float(row.get("tramo2_min"), stats, "tramo2_min")
+            dwell = _optional_float(row.get("estadia_cd_min"), stats, "estadia_min")
             # Etapa regional: el destino administrativo se conserva como contexto
             # del servicio; origen_tipo distingue su semántica de la etapa al CD.
             regional = _service_record(
@@ -388,6 +407,15 @@ def load_multisource(
         "targets": {
             target: sum(getattr(rec, target) is not None for rec in records)
             for target in ("viaje_min", "estadia_min")
+        },
+        # Duraciones largas que quedan en el aprendizaje (antes se borraban >1440).
+        "retained_long": {
+            f"{target}>{threshold:g}": sum(
+                getattr(rec, target) is not None and getattr(rec, target) > threshold
+                for rec in records
+            )
+            for target in ("viaje_min", "estadia_min")
+            for threshold in UMBRALES_LARGOS_REPORTE_MIN
         },
         "by_source": dict(Counter(rec.fuente for rec in records)),
         "driver_feature": "disabled: identities are not comparable across sources",

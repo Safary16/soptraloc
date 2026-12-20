@@ -15,11 +15,17 @@ from .conformal import select_recency_options, weighted_conformal_offset
 from .features import (
     CATEGORICAL_INDICES,
     FEATURE_NAMES,
+    FEATURE_SPEC,
     TARGETS,
     FeatureEncoder,
     TripRecord,
     parse_datetime,
 )
+
+# Estrato de cola larga: post hoc (por duración REAL), solo descriptivo. Las
+# filas del estrato siguen dentro de TODOS los scores globales; el estrato se
+# reporta aparte para que el buen promedio no esconda su error.
+UMBRAL_COLA_LARGA_MIN = 240.0
 
 
 @dataclass(frozen=True)
@@ -165,6 +171,21 @@ class HierarchicalTableBaseline:
         return np.asarray(p50), np.asarray(p90), level_counts
 
 
+def pinball_loss(actual: np.ndarray, quantile: np.ndarray, alpha: float) -> np.ndarray:
+    """Pérdida cuantílica por fila (regla de puntaje propia para el cuantil alpha)."""
+    diff = np.asarray(actual, dtype=np.float64) - np.asarray(quantile, dtype=np.float64)
+    return np.maximum(alpha * diff, (alpha - 1.0) * diff)
+
+
+def quantile_score(actual: np.ndarray, p50: np.ndarray, p90: np.ndarray) -> np.ndarray:
+    """Pinball(0,5) + pinball(0,9) por fila: premia calibración Y nitidez.
+
+    Una banda que solo "cubre" ensanchándose empeora este puntaje; por eso el
+    gate lo usa en vez de la cobertura puntual.
+    """
+    return pinball_loss(actual, p50, 0.5) + pinball_loss(actual, p90, 0.9)
+
+
 def regression_metrics(
     actual: Sequence[float], p50: Sequence[float], p90: Sequence[float]
 ) -> dict[str, float | int]:
@@ -180,6 +201,37 @@ def regression_metrics(
         "cobertura_p90_pct": round(float(np.mean(y <= high) * 100.0), 2),
         "dentro_15min_pct": round(float(np.mean(error <= 15.0) * 100.0), 2),
         "dentro_30min_pct": round(float(np.mean(error <= 30.0) * 100.0), 2),
+        "pinball_p90": round(float(pinball_loss(y, high, 0.9).mean()), 4),
+        "quantile_score": round(float(quantile_score(y, med, high).mean()), 4),
+    }
+
+
+def long_tail_strata(
+    actual: Sequence[float],
+    p50: Sequence[float],
+    p90: Sequence[float],
+    threshold_min: float = UMBRAL_COLA_LARGA_MIN,
+) -> dict[str, Any]:
+    """Estrato de anomalías largas reportado APARTE, nunca restado del global."""
+    y = np.asarray(actual, dtype=np.float64)
+    med = np.asarray(p50, dtype=np.float64)
+    high = np.asarray(p90, dtype=np.float64)
+    if y.shape != med.shape or y.shape != high.shape:
+        raise ValueError("actual/p50/p90 deben tener igual largo")
+    tail = y > threshold_min
+    error = np.abs(y - med)
+    total_error = float(error.sum())
+    return {
+        "umbral_min": threshold_min,
+        "definicion": "post hoc por duración real; descriptivo, no es estrato ex ante",
+        "global_incluye_cola_larga": True,
+        "n_total": int(y.size),
+        "n_cola_larga": int(tail.sum()),
+        "pct_error_abs_en_cola_larga": (
+            round(100.0 * float(error[tail].sum()) / total_error, 2) if total_error > 0 else 0.0
+        ),
+        "normal": regression_metrics(y[~tail], med[~tail], high[~tail]) if (~tail).any() else None,
+        "cola_larga": regression_metrics(y[tail], med[tail], high[tail]) if tail.any() else None,
     }
 
 
@@ -345,6 +397,7 @@ def train_models(
             "cobertura_p90_validacion_pre_conformal_pct": round(float(np.mean(y_val <= val_p90) * 100.0), 2),
             "cobertura_p90_validacion_post_conformal_pct": round(float(np.mean(y_val <= val_p90 + p90_offset) * 100.0), 2),
             "segmentos_holdout": segmented_metrics(test_records, p50, p90, target),
+            "estratos": long_tail_strata(y_test, p50, p90),
             "arboles": trees,
             "entrenamiento_s": timing,
             "duracion_total_target_s": round(time.perf_counter() - target_start, 3),
@@ -356,6 +409,7 @@ def train_models(
         "dataset_sha256": dataset_sha256,
         "n_rows": len(ordered),
         "features": list(FEATURE_NAMES),
+        "feature_spec": dict(FEATURE_SPEC),
         "categorical_features": list(CATEGORICAL_INDICES),
         "targets": list(TARGETS),
         "quantile_adjustments_p90_min": quantile_adjustments_p90,
@@ -380,6 +434,25 @@ def train_models(
         "training_seconds": round(time.perf_counter() - started, 3),
     }
     return ModelArtifact(encoder, boosters, calibrators, metadata)
+
+
+def holdout_start_after_training(artifact: ModelArtifact, records: Sequence[TripRecord]) -> int:
+    """Índice del primer registro con salida ESTRICTAMENTE posterior al entrenamiento.
+
+    Sirve cuando ``records`` no es la lista exacta del entrenamiento (p. ej. el
+    CSV recargado con reglas de integridad nuevas que ya no borran extremos):
+    ahí ``test_start_index`` deja de calzar y un corte por índice podría meter
+    filas de entrenamiento al holdout. El corte por tiempo no puede.
+    """
+    last = artifact.metadata.get("split", {}).get("train_last_departure")
+    if not last:
+        raise ValueError("el modelo no declara train_last_departure")
+    cutoff = parse_datetime(last)
+    ordered = sorted(records, key=lambda rec: (rec.salida_origen, rec.llegada_destino, rec.grupo_id))
+    for idx, rec in enumerate(ordered):
+        if rec.salida_origen > cutoff:
+            return idx
+    raise ValueError("ningún registro es posterior al entrenamiento del modelo")
 
 
 def evaluate_artifact(
@@ -407,6 +480,7 @@ def evaluate_artifact(
         reports[target] = {
             "lightgbm": regression_metrics(y, p50, p90),
             "segmentos_holdout": segmented_metrics(selected, p50, p90, target),
+            "estratos": long_tail_strata(y, p50, p90),
             "calibracion_30min": artifact.calibrators[target].reliability_table(y, p50),
         }
     return reports
