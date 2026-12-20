@@ -3,53 +3,29 @@
 El payload trae datos personales (nombre de conductor, patente y posición), así
 que NO puede quedar en `AllowAny` como el resto del proyecto. Acceso válido:
 
-1. sesión de Django o JWT (los autenticadores ya están en `REST_FRAMEWORK`), o
-2. el header `X-Radar-Token` con el valor de `SOPTRALOC_RADAR_READ_TOKEN`.
+1. sesion de Django o JWT (los autenticadores ya estan en `REST_FRAMEWORK`), o
+2. el header `X-Soptraloc-Read-Token` (acepta tambien el historico
+   `X-Radar-Token`) con el valor de `SOPTRALOC_API_READ_TOKEN`.
 
-Para probar sin credenciales en local, exportar `SOPTRALOC_RADAR_ALLOW_ANON=1`.
+Para probar sin credenciales en local, exportar `SOPTRALOC_API_ALLOW_ANON_READ=1`.
 Ese flag es una comodidad de desarrollo: nunca debe activarse donde haya datos
 reales. Condición de Seba (vía Safari, 20-12-2026) antes del PR #101.
 """
-import hmac
 import logging
-import os
 
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
+
+from apps.core.permissions import LeePII
 
 from .radar import RadarSourceError, radar_state
 
 logger = logging.getLogger(__name__)
 
-READ_TOKEN_ENV = "SOPTRALOC_RADAR_READ_TOKEN"
-ALLOW_ANON_ENV = "SOPTRALOC_RADAR_ALLOW_ANON"
-TOKEN_HEADER = "HTTP_X_RADAR_TOKEN"
-_TRUTHY = {"1", "true", "on", "si", "sí"}
-
-
-def _anon_allowed() -> bool:
-    return os.environ.get(ALLOW_ANON_ENV, "").strip().lower() in _TRUTHY
-
-
-def _token_ok(request) -> bool:
-    expected = os.environ.get(READ_TOKEN_ENV, "").strip()
-    supplied = request.META.get(TOKEN_HEADER, "").strip()
-    if not expected or not supplied:
-        return False
-    return hmac.compare_digest(expected, supplied)
-
-
-class RadarReadPermission(BasePermission):
-    """Sólo lectura autenticada: sesión/JWT o token de lectura por header."""
-
-    def has_permission(self, request, view):
-        if _anon_allowed():
-            return True
-        user = getattr(request, "user", None)
-        if user is not None and getattr(user, "is_authenticated", False):
-            return True
-        return _token_ok(request)
+# La puerta vive en `apps/core/permissions.py` porque no es el unico endpoint
+# que entrega conductor, patente y posicion. Alias historico para no romper
+# imports viejos.
+RadarReadPermission = LeePII
 
 
 @api_view(["GET"])

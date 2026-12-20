@@ -234,6 +234,7 @@
         document.getElementById('radar-status').textContent='Actualizando…';
         try{
             const response=await fetch('/api/radar/estado/?fuente='+encodeURIComponent(sourceSelect.value),{headers:{'Accept':'application/json'},cache:'no-store'});
+            if(response.status===401||response.status===403) throw new Error('Acceso restringido: inicia sesión o envía el token de lectura');
             const data=await response.json();
             if(!response.ok||!data.success) throw new Error(data.error||'No fue posible obtener el radar');
             radarState=data;renderRadar();
