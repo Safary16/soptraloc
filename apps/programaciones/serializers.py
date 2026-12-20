@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from apps.core.anon_read import puede_ver_pii, seudonimo
 from .models import Programacion
 from apps.containers.serializers import ContainerListSerializer
 from apps.drivers.serializers import DriverListSerializer
@@ -44,6 +45,16 @@ class ProgramacionListSerializer(serializers.ModelSerializer):
             'clasificacion_sistema', 'nivel_confianza', 'decision_operador'
         ]
 
+    # Lectura anonima: nombre y patente del conductor salen seudonimizados.
+    def to_representation(self, instancia):
+        datos = super().to_representation(instancia)
+        peticion = self.context.get("request")
+        if peticion is not None and puede_ver_pii(peticion):
+            return datos
+        for campo in ("driver_nombre", "driver_patente"):
+            if campo in datos:
+                datos[campo] = seudonimo(campo, datos.get(campo))
+        return datos
 
 class ProgramacionCreateSerializer(serializers.ModelSerializer):
     """Serializer para crear programaciones"""
