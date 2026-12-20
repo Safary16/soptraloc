@@ -1,0 +1,13 @@
+{
+  "nombre": "huelga_portuaria",
+  "titulo": "Huelga portuaria",
+  "descripcion": "A las 10:30 cuatro camiones paran (huelga): terminan lo que traen encima pero no toman trabajo nuevo, y su cola vuelve al pool. A mediodia entra un servicio urgente a CD. Examina cuanto tarda la politica en reciclar la carga de los camiones parados y quien se hace cargo del urgente.",
+  "estrato": "moderado",
+  "seed": 3302,
+  "cfg": {},
+  "hasta": "23:00",
+  "eventos": [
+    {"hora": "10:30", "tipo": "huelga", "camiones": ["C01", "C03", "C04", "C06"]},
+    {"hora": "12:00", "tipo": "urgente", "objetivo": "C12", "minutos": 60}
+  ]
+}

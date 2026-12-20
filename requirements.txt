@@ -16,6 +16,12 @@ openpyxl==3.1.2
 pandas==2.2.3
 numpy>=1.26.0,<2.0.0
 
+# ML y planificación autónoma (gimnasio/planner)
+lightgbm==4.7.0
+ortools==9.14.6206  # 9.15 exige NumPy>=2 y rompe la restricción del backend
+scikit-learn==1.10.0
+scipy==1.15.3
+
 # Mapbox integration
 requests==2.32.3
 

@@ -21,12 +21,18 @@ ruta a `LightGBMPredictor(model_path=...)`.
 
 from __future__ import annotations
 
+import math
+import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
 from .config import SimConfig
-from .data import Datos, Topologia, franja_de
+from .data import HUB, Datos, Topologia, franja_de
 from .timemodel import NominalModel
+
+ENV_PREDICTOR = "SOPTRALOC_SIM_PREDICTOR"
+_LEGS_CONDUCCION = {"deadhead", "carry", "retorno"}
 
 
 class TablaMedianasPredictor:
@@ -50,6 +56,130 @@ class TablaMedianasPredictor:
 
     def predict_std(self, features: Mapping[str, Any]) -> float:
         return self.predict_dist(features)[1]
+
+
+class CampoPosteriorPredictor:
+    """ETA fisico del campo posterior, mezclado con la tabla por cobertura exacta.
+
+    Solo lee rutas y posteriores ya persistidos. No invoca el muestreador de la
+    verdad ni su calibracion EMOS, y permanencias y pares sin geometria caen a
+    la tabla. La cobertura es la fraccion de distancia con una observacion en
+    la clave exacta celda/direccion/15min/dow. El peso se calcula por componente
+    hub->nodo, tambien para el sentido inverso, como en la geometria nominal.
+    """
+
+    nombre = "campo_posterior"
+
+    def __init__(self, fallback: TablaMedianasPredictor, fuente: Datos | Topologia,
+                 directory: Optional[str | Path] = None):
+        from .campo import ENV_CAMPO_DIR, CampoSpeedModel
+
+        self.fallback = fallback
+        self.topo = fuente.topologia if isinstance(fuente, Datos) else fuente
+        raw = str(directory or os.environ.get(ENV_CAMPO_DIR, "")).strip()
+        if not raw:
+            raise RuntimeError("predictor=campo requiere SOPTRALOC_CAMPO_DIR (directorio privado)")
+        # calibration_path="" evita heredar SOPTRALOC_CAMPO_CAL, que pertenece a la verdad.
+        self.campo = CampoSpeedModel(raw, calibration_path="")
+        self.cargado = True
+        self.motivo_fallback = ""
+        self.n_consultas = 0
+        self.n_conduccion = 0
+        self.suma_cobertura = 0.0
+
+    @lru_cache(maxsize=262144)
+    def _componente_campo(self, nodo: str, hora: float, dow: int) -> Tuple[float, float, float, float]:
+        """(mu, varianza, cobertura, distancia) de la geometria dirigida HUB->nodo."""
+        rid = self.campo.route_key(self.topo.nodos[HUB].pseudo, self.topo.nodos[nodo].pseudo)
+        if rid is None:
+            return 0.0, 0.0, 0.0, 0.0
+        mu_total = 0.0
+        var_total = 0.0
+        distancia_total = 0.0
+        distancia_cubierta = 0.0
+        inicio_min = float(hora) * 60.0
+        for segment in self.campo.routes[rid]:
+            slot, actual_dow = self.campo.latent_key_slot(inicio_min + mu_total, dow)
+            for cell, direction, distance in segment.cells:
+                mu, sigma = self.campo.query(cell, direction, slot, actual_dow)
+                mu = max(0.5, float(mu))
+                minutos = 0.06 * distance / mu
+                mu_total += minutos
+                var_total += (0.06 * distance * sigma / (mu * mu)) ** 2
+                distancia_total += distance
+                exact = self.campo.exact.get((cell, direction, slot, actual_dow))
+                if exact is not None and exact[0] > 0.0:
+                    distancia_cubierta += distance
+        if distancia_total <= 0.0:
+            return 0.0, 0.0, 0.0, 0.0
+        return max(0.5, mu_total), max(0.0, var_total), distancia_cubierta / distancia_total, distancia_total
+
+    def _componente(self, nodo: str, franja: str, hora: float, dow: int) -> Tuple[float, float, float]:
+        mu_t, sd_t = self.fallback.nominal.tramo(HUB, nodo, franja, "med")
+        mu_f, var_f, cobertura, distancia = self._componente_campo(nodo, hora, dow)
+        if distancia <= 0.0 or cobertura <= 0.0:
+            return mu_t, sd_t, 0.0
+        peso = min(1.0, max(0.0, cobertura))
+        mu = peso * mu_f + (1.0 - peso) * mu_t
+        # Mezcla lineal de sigmas: no crea confianza artificial por combinar dos estimadores.
+        sigma = peso * math.sqrt(var_f) + (1.0 - peso) * sd_t
+        return max(0.5, mu), max(0.0, sigma), peso
+
+    def predict(self, features: Mapping[str, Any]) -> float:
+        return self.predict_dist(features)[0]
+
+    def predict_dist(self, features: Mapping[str, Any]) -> Tuple[float, float]:
+        self.n_consultas += 1
+        if features["leg"] not in _LEGS_CONDUCCION:
+            return self.fallback.predict_dist(features)
+        origen, destino = features.get("origen"), features.get("destino")
+        if not origen or not destino or origen == destino:
+            return self.fallback.predict_dist(features)
+        fr = features.get("franja") or franja_de(float(features.get("hora", 12.0)))
+        hora = float(features.get("hora", 12.0)) % 24.0
+        dow = int(features.get("dow", 0)) % 7
+        factor = float(self.fallback.nominal.detour)
+        if origen == HUB or destino == HUB:
+            nodo = destino if origen == HUB else origen
+            mu, sigma, cobertura = self._componente(nodo, fr, hora, dow)
+        else:
+            mu_a, sd_a, cobertura_a = self._componente(origen, fr, hora, dow)
+            mu_b, sd_b, cobertura_b = self._componente(destino, fr, hora, dow)
+            mu = factor * (mu_a + mu_b)
+            sigma = factor * math.hypot(sd_a, sd_b)
+            cobertura = 0.5 * (cobertura_a + cobertura_b)
+        self.n_conduccion += 1
+        self.suma_cobertura += cobertura
+        return max(0.5, mu), max(0.0, sigma)
+
+    def predict_std(self, features: Mapping[str, Any]) -> float:
+        return self.predict_dist(features)[1]
+
+    def diagnostico(self) -> dict:
+        return {
+            "calibracion_verdad_usada": False,
+            "cobertura": "observed_15min_n>0_por_distancia",
+            "n_consultas": self.n_consultas,
+            "n_conduccion": self.n_conduccion,
+            "cobertura_media_conduccion": (
+                self.suma_cobertura / self.n_conduccion if self.n_conduccion else None
+            ),
+            **self.campo.summary(),
+        }
+
+
+def resolver_spec_predictor(spec: str) -> str:
+    """Selector opt-in por entorno; no cambia ningun comportamiento si la variable falta."""
+    selector = os.environ.get(ENV_PREDICTOR, "").strip().lower()
+    if not selector:
+        return spec
+    if selector not in ("tabla", "campo"):
+        raise ValueError(f"{ENV_PREDICTOR} desconocido: {selector!r} (tabla | campo)")
+    if spec == selector:
+        return spec
+    if spec not in ("tabla", "tabla_medianas"):
+        raise ValueError(f"{ENV_PREDICTOR} no puede combinarse con --predictor={spec!r}")
+    return selector
 
 
 # ---------------------------------------------------------------------------------------

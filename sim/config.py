@@ -71,6 +71,7 @@ class SimConfig:
     sigma_kernel_empirico: float = 0.08  # jitter suave al remuestrear viajes reales
     sigma_fallback_cv: float = 0.35      # CV supuesto cuando el predictor no entrega desviacion
     espera_minima_restante_min: float = 3.0
+    truth: str = "pools"                 # 'pools' (actual) | 'campo' (posterior de velocidades)
 
     def con(self, **cambios: Any) -> "SimConfig":
         return dataclasses.replace(self, **cambios)

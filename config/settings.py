@@ -215,6 +215,19 @@ CORS_ALLOW_CREDENTIALS = True
 MAPBOX_API_KEY = config('MAPBOX_API_KEY', default=None)
 MAPBOX_PUBLIC_TOKEN = config('MAPBOX_PUBLIC_TOKEN', default='pk.eyJ1Ijoic2FmYXJ5MTYiLCJhIjoiY21naHlvYTQ5MDNlbDJrbjJjcXRtZGg1YSJ9.WCiyTSY_CCfB02N_Nfx7kg')
 
+# Caché del cliente server-side. La malla de 0,0005° representa ~50 m de
+# latitud; las claves se derivan sin incluir el token privado.
+MAPBOX_CACHE_ENABLED = config('MAPBOX_CACHE_ENABLED', default=True, cast=bool)
+MAPBOX_CACHE_PRECISION_DEGREES = config('MAPBOX_CACHE_PRECISION_DEGREES', default=0.0005, cast=float)
+MAPBOX_CACHE_ROUTE_TTL = config('MAPBOX_CACHE_ROUTE_TTL', default=6 * 60 * 60, cast=int)
+MAPBOX_CACHE_GEOCODE_TTL = config('MAPBOX_CACHE_GEOCODE_TTL', default=30 * 24 * 60 * 60, cast=int)
+MAPBOX_HTTP_TIMEOUT_SECONDS = config('MAPBOX_HTTP_TIMEOUT_SECONDS', default=10, cast=float)
+
+# Radar: lectura en vivo y umbrales de la capa privada opcional.
+RADAR_GPS_STALE_MINUTES = config('RADAR_GPS_STALE_MINUTES', default=15, cast=int)
+RADAR_CONGESTION_MIN_SAMPLES = config('RADAR_CONGESTION_MIN_SAMPLES', default=5, cast=int)
+RADAR_CONGESTION_MAX_BYTES = config('RADAR_CONGESTION_MAX_BYTES', default=25 * 1024 * 1024, cast=int)
+
 # Asignación automática — nombres coherentes con los que lee AssignmentService
 # (auditoría 2026-09-18: antes eran PESO_DISPONIBILIDAD/OCUPACION/CUMPLIMIENTO/PROXIMIDAD,
 # que el código nunca leyó; los ALERTA_* sin uso fueron eliminados).

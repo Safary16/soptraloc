@@ -103,7 +103,6 @@ def resumir(
     por_h: Dict[str, List[Mapping[str, Any]]] = {h: [] for h in estratos}
     for r in rollouts:
         por_h[r["estrato"]].append(r)
-    N = sum(len(v) for v in por_h.values())
     U = _uniformes({h: len(v) for h, v in por_h.items()}, B, seed) if B > 0 else {}
     out: Dict[str, Any] = {}
     for m in nombres:

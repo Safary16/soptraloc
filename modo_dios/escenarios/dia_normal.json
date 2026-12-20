@@ -1,0 +1,10 @@
+{
+  "nombre": "dia_normal",
+  "titulo": "Dia normal",
+  "descripcion": "Jornada tipica sin caos inyectado: la linea base para medir cuanto agrega o quita cada politica cuando no pasa nada raro. Sirve de piso: si aqui una politica pierde ventana, el problema es de planificacion, no de eventos.",
+  "estrato": "normal",
+  "seed": 3101,
+  "cfg": {},
+  "hasta": "23:00",
+  "eventos": []
+}
