@@ -37,7 +37,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__, anon_bridge
 from .config import ESCENARIOS, ESTRATOS_DEFAULT, SimConfig, asignar_estratos
-from .data import Datos, cargar_datos
+from .data import Datos
+from .data_gps import datos_de_corrida
 from .engine import Engine
 from .metrics import TITULARES, calibracion, comparar_pareado, hash_canonico, redondear, resumir
 from .policies import crear_politica
@@ -88,7 +89,12 @@ def crear_predictor(spec: str, datos: Datos, model_path: Optional[str] = None):
 
 
 def _init_worker(opts: Dict[str, Any]) -> None:
-    datos = cargar_datos(opts["data_dir"])
+    # El mundo se elige en UN solo lugar (`datos_de_corrida`): sintetico/anomimizado por defecto,
+    # mundo GPS observado si `SOPTRALOC_MUNDO_GPS` esta exportado. El aviso va a stderr porque
+    # cambiar de mundo tiene que verse en el log de la corrida, no solo dentro del meta.
+    datos, aviso = datos_de_corrida(opts["data_dir"])
+    if aviso:
+        print(f"[eval_runner] {aviso}", file=sys.stderr)
     predictor = crear_predictor(opts["predictor"], datos, opts.get("model"))
     if opts.get("randomize_predictor"):
         predictor = RandomizedPredictor(predictor, DomainRandomizer(opts["seed"]))
