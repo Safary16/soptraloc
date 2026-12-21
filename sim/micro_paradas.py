@@ -197,6 +197,25 @@ class MicroParadas:
         return tuple(perfil)
 
 
+    def costos_pausas(self, rng: KeyedRNG, clave: Tuple, duracion_min: float) -> Tuple[float, ...]:
+        """Duraciones (min) de las micro-paradas de una pierna, para el COSTO del timemodel.
+
+        Mismo conteo (`_pierna_gemela`) y mismas duraciones que `perfil` = un solo instrumento; SIN
+        el reparto de huecos (la posición es asunto del radar) y SIN el tope `FRACCION_PARADA_MAX`:
+        ese tope es de presentación del observador y recortar el COSTO seria truncado silencioso de
+        tiempo. La guarda fisica (no caben mas paradas que `duracion_min / duraciones[0]`) y `N_MAX`
+        se conservan. El costo minuto de estas duraciones se suma SOLO en `TruthModel.tramo`.
+        """
+        if duracion_min <= 0.0 or not self.duraciones:
+            return ()
+        n = max(0, min(self._pierna_gemela(float(duracion_min)), N_MAX,
+                       int(float(duracion_min) / self.duraciones[0])))
+        if n == 0:
+            return ()
+        return tuple(self.duraciones[int(rng.u(*clave, "dm", i) * len(self.duraciones))]
+                     for i in range(n))
+
+
 def avance_movimiento(tau: float, perfil: Tuple[Tuple[float, float], ...]) -> Tuple[float, bool]:
     """(minutos efectivamente conducidos en `tau`, esta_parado_ahora).
 
