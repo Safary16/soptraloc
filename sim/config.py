@@ -8,6 +8,7 @@ dia simulado (270 = 04:30), salvo que se indique otra cosa.
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 
@@ -72,6 +73,10 @@ class SimConfig:
     sigma_fallback_cv: float = 0.35      # CV supuesto cuando el predictor no entrega desviacion
     espera_minima_restante_min: float = 3.0
     truth: str = "pools"                 # 'pools' (actual) | 'campo' (posterior de velocidades)
+    # MODELO DE PARADAS en 4 piezas (timemodel, dictamen 23). Explícito-only: default OFF en el
+    # repo público (env SOPTRALOC_PARADAS_MODEL=on). Unidades del modelo: min (declaradas en
+    # paradas_modelo_v1.json). Con OFF, tramo/dwell son byte-idénticos al modelo sin piezas.
+    paradas_model: bool = field(default_factory=lambda: os.environ.get("SOPTRALOC_PARADAS_MODEL", "") == "on")
 
     def con(self, **cambios: Any) -> "SimConfig":
         return dataclasses.replace(self, **cambios)

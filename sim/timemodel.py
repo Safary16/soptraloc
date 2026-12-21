@@ -16,13 +16,211 @@ CV ~0,6, es la fuente de error grande; el tramo, CV ~0,2).
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 from .config import Escenario, SimConfig
 from .data import HUB, RutaStats, Topologia, franja_de
 from .rng import KeyedRNG
 
 _MIN_TRAMO = 0.5  # minutos
+
+
+def clasificar_racha(posicion: str, banda: str, minutos: float) -> Tuple[str, str]:
+    """(pieza, estrato) EXCLUSIVO de una racha intra-predio (regla de partición del dictamen 23).
+
+    Eje de pieza = posición (primera/interior/ultima); banda de distancia y cola larga son
+    estratos INTERNOS, no piezas. Regla de estrato, en orden: cola_larga_predio si min > 30
+    (conservada SIN truncado — directiva 07:16); else porton_corta si banda == '0-25'; else
+    operativo. Instrumento único: lo importa también el generador de
+    `paradas_modelo_v1.json` (`campo_v1_work/40_paradas_modelo_params.py`).
+    """
+    if posicion == "interior":
+        return "interiores", ("cola_larga_predio" if minutos > 30.0 else "operativo")
+    if minutos > 30.0:
+        return "dwell_principal", "cola_larga_predio"
+    return "dwell_principal", ("porton_corta" if banda == "0-25" else "operativo")
+
+
+class ParadasModel:
+    """Modelo de paradas en 4 piezas (dictamen 23) — solo TIEMPO; la posición es del radar.
+
+    (1) dwell_principal = rachas primera+ultima con estrato conservado `cola_larga_predio` y
+        sub-clase `porton_corta` (MEZCLA interna, nunca minuto aparte);
+    (2) interiores; (4) micro_densa_tramite (costo minuto en tramo(); MISMOS conteos/durs que la
+        feature de posición via `MicroParadas`, un solo instrumento); (5) espera_larga_tramite
+        (mezcla sobre cada racha del perfil, reemplaza la duración: régimen de cola con n=5).
+    Determinista vía KeyedRNG. Unidades: min. Parámetros: `paradas_modelo_v1.json` (contrato v1,
+    sha256_body verificado antes de aceptar). Anti-doble-cómputo: el costo minuto vive SOLO acá y
+    solo se suma en `TruthModel.tramo`.
+    """
+
+    def __init__(self, rng, parametros: dict, *, deterministic: bool = False,
+                 perfil_micro=None) -> None:
+        self.rng = rng
+        self.det = bool(deterministic)
+        self.p = parametros
+        self.perfil_micro = perfil_micro
+        if perfil_micro is None:
+            from .micro_paradas import cargar_desde_entorno
+            self.perfil_micro = cargar_desde_entorno()
+        self._conteo = {"dwell_principal": 0.0, "interiores": 0.0,
+                        "micro_densa_tramite": 0.0, "espera_larga_tramite": 0.0}
+        # Matriz (pieza, estrato) para el QC de resumen() — dictamen 24: el estrato se reporta
+        # APARTE en todo scoring, y resumen() ES el scoring hook.
+        self._conteo_estratos: Dict[str, float] = {}
+        self._n_paradas = 0
+
+    # --------------------------------------------------------------- util de muestreo
+    def _draw2(self, pool: List[float], etiq: List[str], key: Tuple,
+               etiqueta: str) -> Tuple[float, str]:
+        if not pool:
+            return 0.0, "vacio"
+        if self.det:
+            # Semantica det (declarada en el artefacto): SIN regimen largo — se toma el elemento
+            # central del pool tal cual viene ordenado (estocastismo = 0; si el gate algun dia
+            # necesita el regimen largo en det, se piensa aparte). Dictamen 24 P3-1.
+            i = len(pool) // 2
+        else:
+            i = int(self.rng.u(*key, etiqueta) * len(pool))
+        return float(pool[i]), etiq[i]
+
+    def _anotar(self, pieza: str, estrato: str, minutos: float) -> None:
+        clave = f"{pieza}.{estrato}"
+        self._conteo_estratos[clave] = self._conteo_estratos.get(clave, 0.0) + minutos
+
+    # --------------------------------------------------------------------- piezas 1 y 2
+    def estadia_en_predio(self, nodo: str, key: Tuple) -> Tuple[float, dict]:
+        """Piezas 1+2: total de la visita (min) + detalle por pieza/estrato (auditoría)."""
+        piezas = self.p["piezas"]
+        min_p1 = 0.0
+        cola_min = 0.0
+        n_cola = 0
+        for nombre, etiqueta in (("dwell_principal.primera", "primera"),
+                                 ("dwell_principal.ultima", "ultima")):
+            pool = [float(x) for x in piezas[nombre]["pool_min"]]
+            etq = [str(x) for x in piezas[nombre].get("pool_estrato") or ["operativo"] * len(pool)]
+            d, estr = self._draw2(pool, etq, key, etiqueta)
+            min_p1 += d
+            self._anotar("dwell_principal", estr, d)
+            if estr == "cola_larga_predio":
+                n_cola += 1
+                cola_min += d
+        dist_n = {int(k): int(v) for k, v in piezas["interiores"]["dist_n_por_visita"].items()}
+        if self.det:
+            tot = sum(dist_n.values())
+            n_int = int(round(sum(k * v for k, v in dist_n.items()) / max(tot, 1)))
+        else:
+            u = self.rng.u(*key, "n_int")
+            acum, n_int = 0.0, 0
+            tot = sum(dist_n.values())
+            for k in sorted(dist_n):
+                acum += dist_n[k] / max(tot, 1)
+                if u <= acum:
+                    n_int = k
+                    break
+        pool_int = [float(x) for x in piezas["interiores"]["pool_min"]]
+        etq_int = [str(x) for x in piezas["interiores"].get("pool_estrato")
+                   or ["operativo"] * len(pool_int)]
+        min_p2 = 0.0
+        for i in range(n_int):
+            d, estr = self._draw2(pool_int, etq_int, key + ("int", i), "d")
+            min_p2 += d
+            self._anotar("interiores", estr, d)
+            if estr == "cola_larga_predio":   # regla de estrato por RACHA (no por visita)
+                n_cola += 1
+                cola_min += d
+        detalle = {"pieza": "dwell_principal+interiores", "min_dwell_principal": min_p1,
+                   "min_interiores": min_p2, "n_interiores": n_int,
+                   "min_cola_larga_predio": cola_min,
+                   "n_cola_larga_predio": n_cola,
+                   "unidades": "min"}
+        self._conteo["dwell_principal"] += min_p1
+        self._conteo["interiores"] += min_p2
+        return min_p1 + min_p2, detalle
+
+    # ------------------------------------------------------------------------- piezas 4 y 5
+    def pausas_tramite(self, min_base: float, clave: Tuple) -> Tuple[float, dict]:
+        """Piezas 4+5: minutos de paradas EN TRÁMITE dentro de una pierna (extra al base)."""
+        if self.perfil_micro is None or min_base <= 0.0:
+            return 0.0, {"pieza4_min": 0.0, "pieza5_min": 0.0, "n": 0, "unidades": "min"}
+        durs = [float(d) for d in self.perfil_micro.costos_pausas(self.rng, clave, float(min_base))]
+        p5 = float(self.p["piezas"]["espera_larga_tramite"]["p_espera_larga_por_racha"])
+        semillas = [float(x) for x in self.p["piezas"]["espera_larga_tramite"]["pool_semilla_min"]]
+        p4 = p5t = 0.0
+        for i, d in enumerate(durs):
+            es_larga = (self.rng.u(*clave, "p5", i) < p5) if not self.det else False
+            if es_larga:
+                d = self._draw2(semillas, ["semilla"] * len(semillas), clave + ("p5d", i), "sem")[0]
+                p5t += d
+                self._anotar("espera_larga_tramite", "semilla", d)
+            else:
+                p4 += d
+                self._anotar("micro_densa_tramite", "perfil", d)
+        self._conteo["micro_densa_tramite"] += p4
+        self._conteo["espera_larga_tramite"] += p5t
+        self._n_paradas += len(durs)
+        return p4 + p5t, {"pieza4_min": p4, "pieza5_min": p5t, "n": len(durs), "unidades": "min"}
+
+    def resumen(self) -> Dict[str, float]:
+        """QC obligatorio: minutos POR PIEZA y POR (pieza, estrato) = auditoría anti-doble-cómputo
+        viviente + la ley 'el estrato se reporta aparte en todo scoring' (dictámenes 22/24)."""
+        cola = (self._conteo_estratos.get("dwell_principal.cola_larga_predio", 0.0)
+                + self._conteo_estratos.get("interiores.cola_larga_predio", 0.0))
+        return {**{f"min_{k}": round(v, 2) for k, v in self._conteo.items()},
+                **{f"min_estrato_{k}": round(v, 2)
+                   for k, v in sorted(self._conteo_estratos.items())},
+                "min_cola_larga_predio": round(cola, 2),
+                "min_porton_corta": round(
+                    self._conteo_estratos.get("dwell_principal.porton_corta", 0.0), 2),
+                "n_paradas_tramite": float(self._n_paradas),
+                "unidades": 1.0,  # minutos salvo los conteos, que son unidades
+                "version_parametros": float(self.p.get("version", 0))}
+
+
+def cargar_paradas_modelo() -> dict:
+    """parametros del modelo de paradas. Resolución = la del perfil micro (instrumento único de
+    paths): 1) `SOPTRALOC_PARADAS_MODELO` ruta explícita (reglas duras como el micro);
+    2) `paradas_modelo_v1.json` dentro de `SOPTRALOC_CAMPO_DIR`; 3) nada = error si el modelo está
+    activado (nunca 'degradar en silencio'). sha256_body verificado ANTES de aceptar; version
+    distinta de 1 => AVISO PARADAS_VERSION greppable (regla unificada dictamen 15/17).
+    """
+    from . import anon_bridge
+
+    ruta = (os.environ.get("SOPTRALOC_PARADAS_MODELO") or "").strip()
+    if ruta:
+        path = Path(ruta).expanduser().resolve()
+        if anon_bridge.dentro_del_repo(path):
+            raise RuntimeError(f"SOPTRALOC_PARADAS_MODELO no puede apuntar dentro del repo: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"SOPTRALOC_PARADAS_MODELO apunta a un archivo inexistente: {path}")
+    else:
+        from .campo import ENV_CAMPO_DIR
+        base = (os.environ.get(ENV_CAMPO_DIR) or "").strip()
+        if not base:
+            raise FileNotFoundError("modelo de paradas activado sin SOPTRALOC_PARADAS_MODELO ni "
+                                    f"{ENV_CAMPO_DIR}: no se degrada en silencio")
+        path = Path(base).expanduser().resolve() / "paradas_modelo_v1.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"no existe {path} (modelo de paradas activado)")
+    datos = json.loads(path.read_text(encoding="utf-8"))
+    esperado = datos.pop("sha256_body", "")
+    calculado = hashlib.sha256(
+        json.dumps(datos, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    datos["sha256_body"] = esperado
+    if esperado != calculado:
+        raise RuntimeError(f"paradas_modelo: sha256_body {esperado[:16]} != recalculado "
+                           f"{calculado[:16]} ({path})")
+    if int(datos.get("version") or 0) != 1:
+        print(f"AVISO PARADAS_VERSION: parametros en version {datos.get('version')} (esperada 1), "
+              f"archivo {path.name}, sha256_body {esperado[:16]}; se carga igual pero la corrida "
+              "queda etiquetada fuera del contrato paradas_modelo_v1.", file=sys.stderr)
+    datos["_fuente"] = Path(path).name   # solo basename: la ruta absoluta jamás va a meta (24 P3-2)
+    return datos
 
 
 class NominalModel:
@@ -106,6 +304,11 @@ class TruthModel:
         self._jt: Dict[str, float] = {}
         self._jp: Dict[str, float] = {}
         self._jf: Dict[Tuple[str, str], float] = {}
+        # MODELO DE PARADAS (dictamen 23): costo minuto solo en tramo(), la posición es del radar.
+        # Con OFF (default en el repo), tramo/dwell quedan byte-idénticos: el wrapper no suma nada.
+        self._paradas_detalle: List[dict] = []
+        self.paradas = (ParadasModel(rng, cargar_paradas_modelo(), deterministic=self.det)
+                        if cfg.paradas_model else None)
         self.campo = None
         if cfg.truth == "campo":
             from .campo import cargar_campo_desde_entorno
@@ -205,7 +408,20 @@ class TruthModel:
             **self.cobertura_estatica(),
         }
 
+    def resumen_paradas(self) -> Dict[str, float]:
+        """Minutos por pieza de la corrida (QC anti-doble-cómputo del dictamen 22)."""
+        return self.paradas.resumen() if self.paradas is not None else {}
+
     def tramo(self, a: str, b: str, t_inicio: float, key: Tuple) -> float:
+        """Min de conduccion a->b + piezas 4/5 si el modelo de paradas esta activo."""
+        base = self._tramo_sin_paradas(a, b, t_inicio, key)
+        if self.paradas is not None and a != b and base > 0.0:
+            extra, det = self.paradas.pausas_tramite(base, key + ("pa45",))
+            self._paradas_detalle.append(det)
+            base += extra
+        return base
+
+    def _tramo_sin_paradas(self, a: str, b: str, t_inicio: float, key: Tuple) -> float:
         """Minutos de conduccion a->b empezando en t_inicio (antes de factores del conductor/eventos)."""
         if a == b:
             return 0.0
@@ -251,6 +467,13 @@ class TruthModel:
 
     def dwell(self, nodo: str, t_inicio: float, key: Tuple) -> float:
         """Minutos de permanencia en el nodo (la fuente de error grande: CV ~0,6)."""
+        if self.paradas is not None:
+            # Piezas 1+2: el total se reconstruye desde las rachas medidas. Los jitters f_dwell/jp
+            # NO aplican al total de piezas (la dispersion vive dentro de los pools empiricos);
+            # las ventanas de CD siguen mandando encima. Declared en paradas_modelo_v1.json.
+            base, det = self.paradas.estadia_en_predio(nodo, key + ("pa12",))
+            self._paradas_detalle.append(det)
+            return self._aplicar_ventanas(nodo, t_inicio, base, key)
         r = self.topo.ruta(nodo)
         if r is None:
             return 0.0
