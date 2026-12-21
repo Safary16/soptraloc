@@ -33,20 +33,37 @@ def fingerprint(estados: list) -> str:
 
 
 def estado_features() -> dict:
-    """Que estaba ENCENDIDO cuando se sacaron estas huellas.
+    """Que estaba ENCENDIDO cuando se sacaron estas huellas — el estado **RESUELTO**, no la variable.
 
     Un fingerprint sin el estado de las funciones no prueba nada: con `SOPTRALOC_MICRO_PARADAS`
     puesta o no, el numero es igual de largo. Se imprime y se guarda en el artefacto para que dos
     corridas comparables signifiquen "misma etiqueta, mismas funciones", y no "mismo sha por suerte".
+
+    Se resuelve con el MISMO cargador que usa el mundo (`cargar_desde_entorno`), no mirando el
+    entorno: la resolucion (2) toma el perfil de `SOPTRALOC_CAMPO_DIR` sin que este ninguna ruta
+    explicita, y leer solo la variable hacia `--exige-micro on` falso-falso en ese camino (el job
+    `ci-campo-on-default` moria diciendo "resolvio False" con el perfil perfectamente valido en
+    disco). Si el perfil esta corrupto, el cargador falla duro y el gate lo muestra: es el intent
+    de `--exige-micro`, no un ruido que tapar.
     """
     from .micro_paradas import ENV_MICRO
+    from .micro_paradas import cargar_desde_entorno as cargar_micro
     from .velocidades import ENV_VEL
+    from .velocidades import cargar_desde_entorno as cargar_vel
+
     out: dict = {}
-    for nombre, var in (("micro_paradas", ENV_MICRO), ("velocidades", ENV_VEL)):
+    for nombre, var, cargar in (("micro_paradas", ENV_MICRO, cargar_micro),
+                                ("velocidades", ENV_VEL, cargar_vel)):
         ruta = (os.environ.get(var) or "").strip()
-        out[nombre] = bool(ruta)
+        tabla = cargar()
+        out[nombre] = tabla is not None
         out[f"{nombre}_var"] = var
-        out[f"{nombre}_archivo"] = os.path.basename(ruta) if ruta else None
+        salida = os.path.basename(ruta) if ruta else (getattr(tabla, "fuente", "") or None)
+        out[f"{nombre}_archivo"] = os.path.basename(salida) if salida else None
+        out[f"{nombre}_fuente"] = ("env" if ruta else ("campo" if tabla is not None else None))
+        version = getattr(tabla, "version", None)
+        if version is not None:
+            out[f"{nombre}_version"] = int(version)
     return out
 
 

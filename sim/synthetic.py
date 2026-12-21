@@ -186,11 +186,18 @@ def escribir_micro_paradas_sinteticas(directorio: "str | Path", seed: int = 7) -
     # Densidad del campo: pool B real = 313 paradas sobre 2.021 piernas ~= 0,155 por pierna (casi
     # siempre 0). Si CI se sinteticara con 6 paradas por pierna, los tests ejercitarian un regimen
     # ~40x mas denso que produccion y dejarian de valer como evidencia del codigo de produccion.
-    for v in ventanas:
+    for idx, v in enumerate(ventanas):
         p = min(0.45, 0.13 * max(0.2, v / max(med_v, 1e-9)))   # pierna mas larga, algo mas de trafico
         c = 0
         if rnd.random() < p:
             c = 1 + int(rnd.random() < 0.18) + int(rnd.random() < 0.05)
+        # Guarda de cobertura para CI: el perfil sintetico existe para EJERCITAR el codigo del perfil
+        # en cada push. Si todas las piernas de un mundo de test caen en piernas con 0 paradas, el job
+        # "micro ENCENDIDA" corre apagado en la practica (eso es lo que rompio el test del radar con la
+        # densidad realista). Se fuerza 1 parada cada 3 piernas: sigue siendo un regimen del orden del
+        # campo (~0,15/pierna) pero garantiza que el camino con paradas se ejecuta siempre.
+        if idx % 3 == 0:
+            c = max(c, 1)
         cuentas.append(c)
     fracciones = [round(min(0.6, (c * 0.6) / max(v, 0.5)), 4) for c, v in zip(cuentas, ventanas)]
 

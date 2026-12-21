@@ -15,6 +15,9 @@ djangorestframework-simplejwt==5.3.1
 openpyxl==3.1.2
 pandas==2.2.3
 numpy>=1.26.0,<2.0.0
+# Motor de parquet: `sim/data_gps.py` lee las celdas de ruta medidas (*.parquet) y los tests del sim
+# escriben fixtures en parquet. Sin esto, los jobs de sim en CI revientan con "no usable engine".
+pyarrow>=15.0,<27
 
 # ML y planificación autónoma (gimnasio/planner)
 lightgbm==4.7.0
