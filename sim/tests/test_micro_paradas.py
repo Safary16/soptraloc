@@ -431,6 +431,42 @@ class TestEnvInvalidaFallaFuerte(_Montaje):
         self.assertIsNotNone(tabla)
         self.assertEqual(tabla.version, 1)
 
+    def test_version_distinta_de_2_explicita_avisa_greppable(self):
+        """Dictamen 15 (4a): la regla es UNICA para los dos caminos.
+
+        El explcito puede cargar un perfil fuera del contrato v2 (lo pidi el dueo de la ruta) pero
+        NO puede pasar sin aviso: el pool v1 es el MIXTO que rechazo el carril. Sin este aviso, la
+        nica seal estaba en el camino default, que es el que la pausa ya cubre: avisaba donde no
+        hacia falta y callaba donde s.
+        """
+        ruta = self._dir / "v1_aviso.json"
+        ruta.write_text(json.dumps(TABLA_SINT), encoding="utf-8")
+        os.environ[ENV_MICRO] = str(ruta)
+        import io
+        import contextlib
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            tabla = cargar_desde_entorno()
+        self.assertIsNotNone(tabla)
+        self.assertEqual(tabla.version, 1)
+        self.assertIn("AVISO MICRO_VERSION", err.getvalue())
+
+    def test_version_2_explicita_no_avisa(self):
+        """Un perfil dentro del contrato no ensucia el log: el aviso es por excepcin, no un saludo."""
+        ruta = self._dir / "v2_ok.json"
+        datos = dict(TABLA_SINT)
+        datos["version"] = 2
+        ruta.write_text(json.dumps(datos), encoding="utf-8")
+        os.environ[ENV_MICRO] = str(ruta)
+        import io
+        import contextlib
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            tabla = cargar_desde_entorno()
+        self.assertIsNotNone(tabla)
+        self.assertEqual(tabla.version, 2)
+        self.assertNotIn("AVISO MICRO_VERSION", err.getvalue())
+
     def test_campo_sin_archivo_no_inventa(self):
         """Directorio de campo sin perfil = apagado. La ausencia NO es un error."""
         campo = self._dir / "campo_vacio"

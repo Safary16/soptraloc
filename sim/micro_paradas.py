@@ -284,7 +284,18 @@ def cargar_desde_entorno() -> Optional[MicroParadas]:
             raise RuntimeError(f"{ENV_MICRO} no puede apuntar dentro del repo publico: {path}")
         if not path.is_file():
             raise FileNotFoundError(f"{ENV_MICRO} apunta a un archivo que no existe: {path}")
-        return _leer(path)
+        tabla = _leer(path)
+        # Safari (21-12, dictamen 15 punto 4a): la regla es UNICA para los dos caminos. Un perfil
+        # explicito sigue siendo valido con version != 2 (es un experimento declarado, y el dueno
+        # eligio la ruta), pero NO puede pasar sin aviso: el pool v1 es el MIXTO que rechazo el
+        # carril, y una corrida con el tiene que ser greppable en el log. Antes el aviso solo
+        # existia en el camino default, que es justamente el que la pausa ya cubre.
+        if tabla is not None and tabla.version != 2:
+            print(f"AVISO MICRO_VERSION: perfil explicito en version {tabla.version} "
+                  f"(esperada 2), archivo {path.name}, fuente {tabla.fuente_de_datos()}; "
+                  f"se carga igual porque la ruta la pidio quien la pidio, pero la corrida queda "
+                  f"etiquetada como perfil fuera del contrato v2.", file=sys.stderr)
+        return tabla
 
     from .campo import ENV_CAMPO_DIR
     campo = (os.environ.get(ENV_CAMPO_DIR) or "").strip()
