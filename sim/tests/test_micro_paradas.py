@@ -679,15 +679,37 @@ class TestSyntheticContratoV2(unittest.TestCase):
                          "las descartadas tienen que cuadrar con las brutales")
 
     def test_densidad_del_orden_del_campo(self):
-        """Guarda de orden de magnitud: el campo mide ~0,15 micro-paradas por pierna."""
+        """Anclado al CONTRATO pool B v2 (dictamen 34): 0,152 paradas/pierna = 1,44 r/100 km."""
         datos = self._datos()
         cuentas = datos["n_micro_por_pierna"]
         media = sum(cuentas) / len(cuentas)
-        self.assertLess(media, 1.0, f"perfil sintetico {media:.2f} paradas/pierna: irreal y los tests "
-                                    "dejarían de representar produccion")
+        self.assertTrue(0.05 <= media <= 0.30,
+                        f"media sintetica {media:.3f} paradas/pierna fuera del contrato "
+                        "(medida 0,152; banda de sanidad anti-10x)")
         self.assertGreater(sum(cuentas), 0, "un perfil sin ninguna parada no ejercita el codigo")
         med = sorted(float(x) for x in datos["duraciones_min"])[len(datos["duraciones_min"]) // 2]
         self.assertTrue(0.2 <= med <= 2.0, f"mediana sintetica fuera del orden del campo: {med}")
+
+    def test_densidad_fiel_100km(self):
+        """Blanco del contrato publicado por el propio sorteo: 1,44 ± 1,0 r/100 km."""
+        datos = self._datos()
+        r100 = datos["rachas_100km"]
+        self.assertTrue(0.44 <= r100 <= 2.44,
+                        f"rachas_100km {r100} fuera de la banda del contrato (1,44 ± 1,0)")
+        self.assertEqual(datos["blanco_contrato"]["rachas_100km"], 1.44)
+
+    def test_pierna_km_min_realista(self):
+        """Relación km/min de las piernas = marginales MEDIDAS (p25/50/75 = 0,627/1,001/1,259).
+
+        CORRECCIÓN de banda (dictamen 34 §3 venía [0,25; 0,73], y esa banda hubiera BLINDADO un
+        error de unidades: la medición real del lomo es 1,001 km/min = 60 km/h, por encima del
+        techo de esa banda). Medida > propuesta a ojo: la banda va anclada a los nudos medidos.
+        """
+        datos = self._datos()
+        ventanas, kms = datos["ventana_por_pierna"], datos["km_por_pierna"]
+        rel = sorted(k / max(v, 1e-9) for k, v in zip(kms, ventanas))
+        med = rel[len(rel) // 2]
+        self.assertTrue(0.60 <= med <= 1.35, f"km/min mediano {med:.3f} fuera de los nudos medidos")
 
     def test_misma_semilla_misma_firma(self):
         self.assertEqual(self._datos(11)["sha256_body"], self._datos(11)["sha256_body"])

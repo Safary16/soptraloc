@@ -170,6 +170,32 @@ def escribir_micro_paradas_sinteticas(directorio: "str | Path", seed: int = 7) -
               "hueco_corte_min": 5.0}
     piso = 0.02  # piso del cargador (DURACION_MIN_MIN): lo que cae debajo se descarta y se declara
 
+    # ---------------------------------------------------------------- marginales MEDIDAS
+    # Derivadas del CONTRATO pool B v2 del campo (`micro_paradas_sim.json`, pool B dev,
+    # sha256_body ea0a9d3caa...74c1): 2.021 piernas reales de tramite, 308 rachas, 21.440 km.
+    # BLANCO del dictamen 34: DENTRO del contrato el blanco es lo que el contrato mide =
+    # **1.44 rachas/100 km** (0.152 por pierna). El 11.65 'historico' era de OTRO corte (pool
+    # laxo) y vive solo en los informes con su poblacion declarada: el 'faltan 7,2' murio como
+    # trampa de poblacion. Distribucion MEDIDA de cuentas por pierna (n=2.021): 0: 96.5 %,
+    # 1: 1.5 %, 2: 0.6 %, 3: 0.3 %, cola 4-36 ~1.1 % (esta cola de semaforos gobierna la
+    # varianza: se SORTEA completa, jamas se recorta).
+    _CUENTAS_VAL = (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 15, 17, 22, 23, 36)
+    _CUENTAS_PESOS = (1951, 30, 13, 6, 5, 1, 2, 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1)
+    # Nudos p10/p25/p50/p75/p90 MEDIDOS (min por pierna, y km por minuto de pierna; el lomo
+    # medido = 1.001 km/min = 60 km/h).
+    _VEN_NUDOS = (1.3, 3.0, 7.77, 15.53, 25.9)
+    _KM_MIN_NUDOS = (0.391, 0.627, 1.001, 1.259, 1.374)
+
+    def _interp(u: float, nudos) -> float:
+        """Percentil por interpolacion lineal sobre los nudos p10..p90 (colas = clamp)."""
+        ps = (0.10, 0.25, 0.50, 0.75, 0.90)
+        u = min(max(u, 0.10), 0.90)
+        for i in range(len(ps) - 1):
+            if u <= ps[i + 1]:
+                t = (u - ps[i]) / (ps[i + 1] - ps[i])
+                return nudos[i] + t * (nudos[i + 1] - nudos[i])
+        return nudos[-1]
+
     # 322 rachas como el pool B real; una fraccion cae debajo del piso y se descarta DECLARADA.
     brutas: List[float] = []
     while len(brutas) < 322:
@@ -178,27 +204,16 @@ def escribir_micro_paradas_sinteticas(directorio: "str | Path", seed: int = 7) -
     duraciones = [x for x in brutas if x >= piso]
     descartadas = [x for x in brutas if x < piso]
 
-    n_piernas = 340
-    ventanas = [round(0.5 + rnd.random() * 78.0, 2) for _ in range(n_piernas)]
-    kms = [round(v * (0.055 + rnd.random() * 0.03), 3) for v in ventanas]
-    cuentas = []
-    med_v = sorted(ventanas)[len(ventanas) // 2]
-    # Densidad del campo: pool B real = 313 paradas sobre 2.021 piernas ~= 0,155 por pierna (casi
-    # siempre 0). Si CI se sinteticara con 6 paradas por pierna, los tests ejercitarian un regimen
-    # ~40x mas denso que produccion y dejarian de valer como evidencia del codigo de produccion.
-    for idx, v in enumerate(ventanas):
-        p = min(0.45, 0.13 * max(0.2, v / max(med_v, 1e-9)))   # pierna mas larga, algo mas de trafico
-        c = 0
-        if rnd.random() < p:
-            c = 1 + int(rnd.random() < 0.18) + int(rnd.random() < 0.05)
-        # Guarda de cobertura para CI: el perfil sintetico existe para EJERCITAR el codigo del perfil
-        # en cada push. Si todas las piernas de un mundo de test caen en piernas con 0 paradas, el job
-        # "micro ENCENDIDA" corre apagado en la practica (eso es lo que rompio el test del radar con la
-        # densidad realista). Se fuerza 1 parada cada 3 piernas: sigue siendo un regimen del orden del
-        # campo (~0,15/pierna) pero garantiza que el camino con paradas se ejecuta siempre.
-        if idx % 3 == 0:
-            c = max(c, 1)
-        cuentas.append(c)
+    n_piernas = 2021   # POBLACION real del contrato (dictamen 34): con la densidad honesta,
+                       # 2.021 x 0.152 ~= 308 paradas = las 308 del contrato => cobertura para CI
+                       # POR CONSTRUCCION y el forzado 1-cada-3 queda BORRADO (era un piso de
+                       # densidad callado: inflacion silenciosa = familia de lo prohibido).
+    ventanas = [round(min(max(_interp(rnd.random(), _VEN_NUDOS), 0.4), 78.0), 2)
+                for _ in range(n_piernas)]
+    # km por pierna = ventana x velocidad, ambas sorteadas de LAS MARGINALES MEDIDAS (la relacion
+    # km/min conjunta cae realista por construccion; lomo medido 1.001 km/min).
+    kms = [round(v * min(max(_interp(rnd.random(), _KM_MIN_NUDOS), 0.15), 1.6), 3) for v in ventanas]
+    cuentas = [int(rnd.choices(_CUENTAS_VAL, weights=_CUENTAS_PESOS)[0]) for _ in range(n_piernas)]
     fracciones = [round(min(0.6, (c * 0.6) / max(v, 0.5)), 4) for c, v in zip(cuentas, ventanas)]
 
     def resumen(vals: List[float]) -> Dict[str, float]:
@@ -230,6 +245,12 @@ def escribir_micro_paradas_sinteticas(directorio: "str | Path", seed: int = 7) -
         "ventana_por_pierna": ventanas,
         "km_por_pierna": kms,
         "n_micro_por_pierna": cuentas,
+        # Artefacto-bindings de literales (dictamen 34 §4): la densidad real del SORTEO se
+        # publica y el comment ya no puede contar una densidad que no existe. Blanco = 1.44.
+        "rachas_100km": round(100.0 * sum(cuentas) / max(sum(kms), 1e-9), 2),
+        "blanco_contrato": {"poblacion": "pool B v2 dev, predicado estricto",
+                            "rachas_100km": 1.44, "piernas": 2021, "rachas": 308,
+                            "sha256_body_fuente": "ea0a9d3caaa9d122ea74e62c12b39592920a9e929c84370656695aee743d74c1"},
         "pierna_ventana_mediana_min": round(sorted(ventanas)[n_piernas // 2], 2),
         "fraccion_parado_mediana": round(sorted(fracciones)[n_piernas // 2], 4),
         "fraccion_parado_p95": round(fracciones[min(n_piernas - 1, int(0.95 * n_piernas))], 4),
