@@ -17,7 +17,13 @@ pandas==2.2.3
 numpy>=1.26.0,<2.0.0
 # Motor de parquet: `sim/data_gps.py` lee las celdas de ruta medidas (*.parquet) y los tests del sim
 # escriben fixtures en parquet. Sin esto, los jobs de sim en CI revientan con "no usable engine".
-pyarrow>=15.0,<27
+# Serie 15-17, y NO es capricho: este repo fija `numpy>=1.26,<2`, y pyarrow deja de declarar NumPy
+# a partir de 18.0.0 (17.0.0 es el ultimo que pide `numpy>=1.16.6`). En el runner de CI (py 3.12 +
+# numpy 1.26.4) pip INSTALABA pyarrow 26.0.1 pero `import pyarrow` fallaba adentro del proceso y
+# pandas reportaba "Missing optional dependency 'pyarrow'" con 24 errores en los fixtures parquet.
+# Con la serie 15-17 el motor carga bajo numpy 1.x; es tambien el rango que pandas 2.2.3 soporta.
+# (La caja de desarrollo trae numpy 2.5 + pyarrow 26 y por eso ahi pasa: otra razon para fijar.)
+pyarrow>=15.0,<18
 
 # ML y planificación autónoma (gimnasio/planner)
 lightgbm==4.7.0
