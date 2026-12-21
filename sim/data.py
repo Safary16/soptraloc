@@ -209,33 +209,93 @@ def _ruta_stats(rid: str, origen_id: str, destino_id: str, v: Mapping) -> RutaSt
     )
 
 
-def _leer_pools_csv(path: Path, claves_ruta: Mapping[str, str], n_min: int) -> Tuple[Dict[str, Tuple[List[float], List[float]]], int]:
-    """Lee SOLO ruta/tramo_min/permanencia_min del CSV. Devuelve ({ruta_clave: (tramos, perms)}, n_filas)."""
+def _leer_pools_csv(path: Path, claves_ruta: Mapping[str, str], n_min: int,
+                    col_tramo: str = "tramo_min", filtro_dev: bool = False,
+                    ) -> Tuple[Dict[str, Tuple[List[float], List[float]]], int, Dict[str, object]]:
+    """Lee ruta/<tiempo base>/permanencia_min. Devuelve (pools, n_filas, info).
+
+    MATRIZ de coherencia (dictamen 29): UNA sola columna de tiempo por carga (`col_tramo` =
+    'tramo_min' | 'tramo_mov_min'), nada de mezclar en silencio. `filtro_dev=True` (modo mov)
+    re-agrega los PARÁMETROS solo con el corpus de desarrollo 2026-12-01..09 (vaso 2: la columna
+    cruda de 32 días es activo vaso 1, pero el emp/stats por ruta no absorbe el held-out —
+    `emp_fuente_dias = dev`). Filas con la columna de tiempo vacía se DESCUENTAN y se cuentan en
+    `sin_medida`: jamás se imputan (hueco declarado). `info['tramo_min_media']` = referencia del
+    control de reconstrucción (siempre sobre la columna clásica)."""
     pools: Dict[str, Tuple[List[float], List[float]]] = {}
     n_filas = 0
+    en_dev = 0
+    sin_medida = 0
+    suma_ref = 0.0
+    n_ref = 0
+    suma_col = 0.0
+    n_col = 0
     with open(path, newline="", encoding="utf-8") as fh:
         rd = csv.reader(fh)
         header = next(rd)
         try:
-            i_ruta, i_tr, i_pm = header.index("ruta"), header.index("tramo_min"), header.index("permanencia_min")
+            i_ruta, i_tr, i_pm = header.index("ruta"), header.index(col_tramo), header.index("permanencia_min")
         except ValueError as exc:
-            raise ValueError("el CSV de viajes no tiene las columnas ruta/tramo_min/permanencia_min") from exc
+            raise ValueError(f"el CSV de viajes no tiene las columnas ruta/{col_tramo}/permanencia_min") from exc
+        i_ref = header.index("tramo_min")
+        i_fecha = header.index("salida_origen") if filtro_dev else -1
         for row in rd:
             n_filas += 1
             clave = row[i_ruta]
+            ref = _num(row[i_ref])
+            if ref is not None:
+                suma_col += ref        # media de la columna TODA (externa, solo etiquetada)
+                n_col += 1
             if clave not in claves_ruta:
                 continue
-            tr, pm = _num(row[i_tr]), _num(row[i_pm])
+            if filtro_dev:
+                if not ("2026-12-01" <= row[i_fecha][:10] <= "2026-12-09"):
+                    continue
+                en_dev += 1
+            celda = row[i_tr].strip() if i_tr < len(row) else ""
+            if not celda:
+                sin_medida += 1
+                continue          # hueco declarado: jamás se rellena
+            tr, pm = _num(celda), _num(row[i_pm])
             lst = pools.setdefault(clave, ([], []))
             if tr is not None:
                 lst[0].append(tr)
             if pm is not None:
                 lst[1].append(pm)
-    return pools, n_filas
+            # AJUSTE dictamen 31: la referencia del centinela se acumula DESPUÉS de los filtros
+            # (mismas rutas del mundo + ventana dev en modo mov) = ref y salida miden LO MISMO.
+            # Antes estaba antes de los `continue` y comparaba poblaciones distintas: la trampa de
+            # población en el centinela hacía que avisara de más o tapara deriva real.
+            if ref is not None:
+                suma_ref += ref
+                n_ref += 1
+    info = {"sin_medida": sin_medida, "en_ventana_dev": en_dev,
+            "tramo_min_media": (suma_ref / n_ref if n_ref else None),
+            "tramo_min_media_columna": (suma_col / n_col if n_col else None)}
+    return pools, n_filas, info
+
+
+def _stats_tramo(rs: RutaStats, vals: List[float]) -> RutaStats:
+    """Estadísticas de tramo RE-AGREGADAS desde la columna de tiempo de la carga (anti-mixto).
+
+    En modo `tramo_mov_min` el JSON de la tabla también trae el tiempo quieto incrustado (es lo que
+    P-DOBLE confirmó), así que media/desv(muestra)/mediana/p90/min/max salen de LO MEDIDO en la
+    misma columna de tiempo que alimenta el pool. Unidades: min. `n_obs`/permanencias/franjas se
+    conservan tal cual.
+    """
+    import statistics as st
+    xs = sorted(float(x) for x in vals)
+    n = len(xs)
+    return RutaStats(**{**rs.__dict__,
+                        "tramo_mean": sum(xs) / n,
+                        "tramo_sd": st.stdev(xs) if n > 1 else 0.0,
+                        "tramo_med": float(st.median(xs)),
+                        "tramo_p90": xs[min(n - 1, int(0.9 * n))],
+                        "tramo_min": xs[0], "tramo_max": xs[-1]})
 
 
 def cargar_rutas(
-    rutas_path: Path, viajes_path: Optional[Path], mod, anon, n_min_emp: int = 30
+    rutas_path: Path, viajes_path: Optional[Path], mod, anon, n_min_emp: int = 30,
+    tiempo_base: str = "tramo_min",
 ) -> Tuple[Topologia, Dict[str, object], List[Tuple[str, str, int]]]:
     """Construye la topologia hub-and-spoke.
 
@@ -259,8 +319,12 @@ def cargar_rutas(
 
     pools: Dict[str, Tuple[List[float], List[float]]] = {}
     n_viajes = 0
+    sin_base: List[str] = []          # rutas sin medida mov: FUERA del mundo ON (se declara)
+    info_pools: Dict[str, object] = {}
     if viajes_path is not None and Path(viajes_path).exists():
-        pools, n_viajes = _leer_pools_csv(Path(viajes_path), {k: "" for k, _ in hub_rutas}, n_min_emp)
+        pools, n_viajes, info_pools = _leer_pools_csv(
+            Path(viajes_path), {k: "" for k, _ in hub_rutas}, n_min_emp,
+            col_tramo=tiempo_base, filtro_dev=(tiempo_base == "tramo_mov_min"))
 
     nodos: Dict[str, Nodo] = {HUB: Nodo(HUB, "hub", None, anon.pseudonym_cd(hub_name))}
     n_pool = 0
@@ -272,6 +336,14 @@ def cargar_rutas(
             nid = f"{prefijo}{i:02d}"
             rs = _ruta_stats(f"R_{nid}", HUB, nid, v)
             tr, pm = pools.get(k, ([], []))
+            if tiempo_base == "tramo_mov_min":
+                # anti-mixto: en modo mov TODO el tiempo base sale de la columna mov (el JSON
+                # tambien trae quieto incrustado = P-DOBLE). Ruta sin medida mov => FUERA del
+                # mundo ON (dictamen 29); se lista en huecos_tramo_mov_min, jamas se rellena.
+                if not tr:
+                    sin_base.append(anon.pseudonym_cd(str(v.get("destino"))))
+                    continue
+                rs = _stats_tramo(rs, tr)
             # recorte a los extremos LIMPIOS de la tabla (el JSON ya excluyo outliers)
             tr = [x for x in tr if rs.tramo_min - 1e-6 <= x <= rs.tramo_max + 1e-6]
             pm = [x for x in pm if rs.perm_min - 1e-6 <= x <= rs.perm_max + 1e-6]
@@ -318,6 +390,13 @@ def cargar_rutas(
         "n_rutas_con_pool_empirico": n_pool,
         "n_obs_hub": sum(nd.ruta.n_obs for nd in nodos.values() if nd.ruta),
     }
+    meta["fuente_tiempo_base"] = tiempo_base
+    meta["emp_fuente_dias"] = ("dev 2026-12-01..09" if tiempo_base == "tramo_mov_min" else "historico")
+    meta["huecos_tramo_mov_min"] = sin_base
+    meta["sin_medida_tramo_mov_min"] = info_pools.get("sin_medida", 0)
+    meta["viajes_en_ventana_dev"] = info_pools.get("en_ventana_dev", 0)
+    topo.fuente_tiempo_base = tiempo_base        # Topologia es dataclass mutable
+    topo.tramo_pool_media_min = info_pools.get("tramo_min_media")   # ref. reconstruccion
     return topo, meta, cand
 
 
@@ -400,8 +479,13 @@ def cargar_datos(
     viajes: Optional[str | Path] = None,
     n_min_emp: int = 30,
     permitir_fallback_cd: bool = False,
+    tiempo_base: Optional[str] = None,
 ) -> Datos:
     """Carga datos anonimizados; un CD sin match falla salvo fallback explícito y unívoco."""
+    tiempo_base = tiempo_base or os.environ.get("SOPTRALOC_TIEMPO_BASE") or "tramo_min"
+    if tiempo_base not in ("tramo_min", "tramo_mov_min"):
+        raise ValueError(f"SOPTRALOC_TIEMPO_BASE desconocido: {tiempo_base!r} "
+                         "(valores: tramo_min | tramo_mov_min)")
     base = resolver_data_dir(data_dir)
     sp = Path(servicios) if servicios else base / ARCHIVO_SERVICIOS
     rp = Path(rutas) if rutas else base / ARCHIVO_RUTAS
@@ -411,7 +495,7 @@ def cargar_datos(
             raise FileNotFoundError(f"falta el archivo de datos: {p.name} (directorio {p.parent})")
 
     mod, anon = anon_bridge.make_anon()
-    topo, meta, cand = cargar_rutas(rp, vp if vp.exists() else None, mod, anon, n_min_emp)
+    topo, meta, cand = cargar_rutas(rp, vp if vp.exists() else None, mod, anon, n_min_emp, tiempo_base)
     dias, pool, destino_raw = cargar_servicios(sp, mod, anon)
 
     # destino de los servicios -> nodo CD (uso transitorio del valor crudo, descartado al salir)

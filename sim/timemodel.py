@@ -46,6 +46,30 @@ def clasificar_racha(posicion: str, banda: str, minutos: float) -> Tuple[str, st
     return "dwell_principal", ("porton_corta" if banda == "0-25" else "operativo")
 
 
+TOL_RECONSTRUCCION = 0.10   # dictamen 28: tolerancia del control de reconstrucción (pre-fijada)
+
+
+def minutos_por_estado(ts, vel, t0: float, t1: float, estado: str) -> float:
+    """Minutos de la ventana [t0, t1] en UN estado de racha — EL CORTE ÚNICO de la casa.
+
+    Racha = intervalos consecutivos con AMBOS puntos en el estado (`quieto` = vel==0 /
+    `movimiento` = vel>0), dt contado 0..120 s anti-hueco de emisión (misma regla que la medición
+    del riesgo emp_tramo). Es el instrumento que comparten los diagnósticos 41_/42_ del carril de
+    instrumentos (dictamen 28 regla 2: UNA sola definición de pierna). Unidades: min.
+    """
+    import numpy as np
+
+    mask = (ts >= t0) & (ts <= t1)
+    ts_v = np.asarray(ts)[mask]
+    vv = np.asarray(vel, dtype=float)[mask]
+    ok = (vv == 0.0) if estado == "quieto" else (vv > 0.0)
+    total = 0.0
+    for k in range(1, len(ts_v)):
+        if ok[k] and ok[k - 1]:
+            total += min(max(float(ts_v[k] - ts_v[k - 1]) / 60.0, 0.0), 2.0)   # 120 s = 2 min
+    return total
+
+
 class ParadasModel:
     """Modelo de paradas en 4 piezas (dictamen 23) — solo TIEMPO; la posición es del radar.
 
@@ -307,6 +331,20 @@ class TruthModel:
         # MODELO DE PARADAS (dictamen 23): costo minuto solo en tramo(), la posición es del radar.
         # Con OFF (default en el repo), tramo/dwell quedan byte-idénticos: el wrapper no suma nada.
         self._paradas_detalle: List[dict] = []
+        # --- MATRIZ DE COHERENCIA (dictamen 29): 2 combinaciones sanas, 2 errores duros ---
+        #   paradas OFF + tramo_min      = mundo byte-idéntico v8/v9          (OK)
+        #   paradas ON  + tramo_mov_min  = mundo calibrado (base = conducción) (OK)
+        #   paradas ON  + tramo_min      = ERROR (doble cómputo del tiempo quieto incrustado)
+        #   paradas OFF + tramo_mov_min  = ERROR (mundo demasiado rápido: nadie dibuja las pausas)
+        fuente = str(getattr(topo, "fuente_tiempo_base", "tramo_min"))
+        if cfg.paradas_model and fuente != "tramo_mov_min":
+            raise RuntimeError("paradas ON exige SOPTRALOC_TIEMPO_BASE=tramo_mov_min: con tramo_min "
+                               "el tiempo quieto ya viene embebido y PA4/5 lo contaría dos veces")
+        if not cfg.paradas_model and fuente == "tramo_mov_min":
+            raise RuntimeError("tramo_mov_min con paradas OFF = mundo demasiado rápido: los modelos "
+                               "de pausa no corren en ningún lado")
+        self._recons = {"n": 0, "suma_base": 0.0, "suma_pausas": 0.0}
+        # (después de la matriz: el artefacto solo se toca en una combinación sana)
         self.paradas = (ParadasModel(rng, cargar_paradas_modelo(), deterministic=self.det)
                         if cfg.paradas_model else None)
         self.campo = None
@@ -409,17 +447,35 @@ class TruthModel:
         }
 
     def resumen_paradas(self) -> Dict[str, float]:
-        """Minutos por pieza de la corrida (QC anti-doble-cómputo del dictamen 22)."""
-        return self.paradas.resumen() if self.paradas is not None else {}
+        """Minutos por pieza + control de reconstrucción (regla 3 del dictamen 28).
+
+        `reconstruccion_tramo_delta` = (media(base+pausas) − media(tramo_min del pool)) /
+        media(pool). Tolerancia pre-fijada `TOL_RECONSTRUCCION`; fuera de ella la corrida se marca
+        con aviso greppable `AVISO RECONSTRUCCION_TRAMO` y se reporta con aviso.
+        """
+        res = self.paradas.resumen() if self.paradas is not None else {}
+        n = self._recons["n"]
+        ref = getattr(self.topo, "tramo_pool_media_min", None)
+        if n and ref:
+            delta = ((self._recons["suma_base"] + self._recons["suma_pausas"]) / n - ref) / ref
+            res["reconstruccion_tramo_delta"] = round(float(delta), 4)
+            if abs(delta) > TOL_RECONSTRUCCION:
+                print(f"AVISO RECONSTRUCCION_TRAMO: delta {delta:+.3f} fuera de la tolerancia "
+                      f"{TOL_RECONSTRUCCION} (media base+pausas vs media tramo_min del pool); "
+                      "la corrida se reporta con aviso.", file=sys.stderr)
+        return res
 
     def tramo(self, a: str, b: str, t_inicio: float, key: Tuple) -> float:
         """Min de conduccion a->b + piezas 4/5 si el modelo de paradas esta activo."""
         base = self._tramo_sin_paradas(a, b, t_inicio, key)
+        extra = 0.0
         if self.paradas is not None and a != b and base > 0.0:
             extra, det = self.paradas.pausas_tramite(base, key + ("pa45",))
             self._paradas_detalle.append(det)
-            base += extra
-        return base
+        self._recons["n"] += 1
+        self._recons["suma_base"] += base
+        self._recons["suma_pausas"] += extra
+        return base + extra
 
     def _tramo_sin_paradas(self, a: str, b: str, t_inicio: float, key: Tuple) -> float:
         """Minutos de conduccion a->b empezando en t_inicio (antes de factores del conductor/eventos)."""

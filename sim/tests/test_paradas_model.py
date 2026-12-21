@@ -13,12 +13,13 @@ from __future__ import annotations
 import json
 from typing import Tuple
 
+import numpy as np
 import pytest
 
 from sim.config import ESCENARIOS, SimConfig
 from sim.rng import KeyedRNG
 from sim.timemodel import (ParadasModel, TruthModel, cargar_paradas_modelo,
-                           clasificar_racha)
+                           clasificar_racha, minutos_por_estado)
 
 SEED = 20261221
 
@@ -197,3 +198,97 @@ def test_cargador_sha_y_aviso(tmp_path, monkeypatch, capsys):
     ruta.write_text(json.dumps({**cuerpo, "sha256_body": "muerta"}), encoding="utf-8")
     with pytest.raises(RuntimeError):
         cargar_paradas_modelo()
+
+
+# ============================================ coherencia tramo_min / tramo_mov_min (dictamen 28/29)
+def _topo_stub(fuente: str = "tramo_min"):
+    class _T:
+        pass
+    t = _T()
+    t.fuente_tiempo_base = fuente
+    t.tramo_pool_media_min = 100.0
+    t.ruta = lambda nodo: None
+    t.nodos = {}
+    t.franja_global = {}
+    return t
+
+
+def _artefacto_valido(tmp_path):
+    import hashlib
+    cuerpo = _params()
+    sha = hashlib.sha256(json.dumps(cuerpo, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    ruta = tmp_path / "paradas_modelo_v1.json"
+    ruta.write_text(json.dumps({**cuerpo, "sha256_body": sha}), encoding="utf-8")
+    return ruta
+
+
+def _truth(fuente: str, paradas: bool) -> TruthModel:
+    return TruthModel(_topo_stub(fuente), SimConfig(paradas_model=paradas),
+                      KeyedRNG(SEED), ESCENARIOS["normal"], deterministic=True)
+
+
+def test_matriz_coherencia(monkeypatch, tmp_path):
+    # 2 combinaciones sanas ...
+    _truth("tramo_min", False)
+    monkeypatch.setenv("SOPTRALOC_PARADAS_MODELO", str(_artefacto_valido(tmp_path)))
+    _truth("tramo_mov_min", True)
+    # ... y 2 errores duros (las de la matriz del dictamen 29)
+    with pytest.raises(RuntimeError, match="demasiado rapido|mundo demasiado"):
+        _truth("tramo_mov_min", False)
+    with pytest.raises(RuntimeError, match="dos veces"):
+        _truth("tramo_min", True)
+
+
+def test_minutos_por_estado_corte_unico():
+    ts = np.array([0.0, 60, 120, 180, 240, 300, 360, 420])
+    vel = np.array([10.0, 5, 0, 0, 8, 0, 12, 9])
+    assert minutos_por_estado(ts, vel, 0, 420, "movimiento") == pytest.approx(2.0)
+    assert minutos_por_estado(ts, vel, 0, 420, "quieto") == pytest.approx(1.0)
+    # dt cap 120 s anti-hueco: 5 min entre dos quietos cuentan como 2
+    ts2 = np.array([0.0, 300])
+    vel2 = np.array([0.0, 0])
+    assert minutos_por_estado(ts2, vel2, 0, 300, "quieto") == pytest.approx(2.0)
+
+
+def test_reconstruccion_aviso(capsys):
+    truth = _truth("tramo_min", False)
+    truth._recons.update(n=1, suma_base=200.0, suma_pausas=0.0)   # ref = 100 => delta +1,0
+    res = truth.resumen_paradas()
+    assert res["reconstruccion_tramo_delta"] == pytest.approx(1.0)
+    assert "AVISO RECONSTRUCCION_TRAMO" in capsys.readouterr().err
+    truth2 = _truth("tramo_min", False)
+    truth2._recons.update(n=1, suma_base=105.0, suma_pausas=0.0)  # delta 0,05 dentro de 0,10
+    r2 = truth2.resumen_paradas()
+    assert r2["reconstruccion_tramo_delta"] == pytest.approx(0.05)
+    assert "AVISO RECONSTRUCCION_TRAMO" not in capsys.readouterr().err
+
+
+def test_mov_sin_medida_no_se_rellena(tmp_path):
+    from sim.data import _leer_pools_csv
+    p = tmp_path / "viajes.csv"
+    p.write_text("ruta,tramo_min,tramo_mov_min,permanencia_min,salida_origen\n"
+                 "R1,100,90,50,2026-12-02 08:00:00\n"
+                 "R1,120,,60,2026-12-03 08:00:00\n"
+                 "R1,200,180,70,2026-11-20 08:00:00\n", encoding="utf-8")
+    pools, n_filas, info = _leer_pools_csv(p, {"R1": ""}, 30,
+                                          col_tramo="tramo_mov_min", filtro_dev=True)
+    assert n_filas == 3
+    assert info["sin_medida"] == 1          # la vacía: hueco declarado, jamás imputada
+    assert info["en_ventana_dev"] == 2      # filas de dev (antes del descuento de vacías)
+    assert pools["R1"][0] == [90.0]         # la de noviembre NO entra: vaso 2 manda
+    # AJUSTE dictamen 31: la ref del centinela se acumula DESPUÉS de los filtros (misma población
+    # que los pools) — solo la fila 1 pasó todos los filtros:
+    assert info["tramo_min_media"] == pytest.approx(100.0)
+    assert info["tramo_min_media_columna"] == pytest.approx((100 + 120 + 200) / 3)  # externa
+
+
+def test_off_byte_identico_de_pools(tmp_path):
+    from sim.data import _leer_pools_csv
+    p = tmp_path / "viajes.csv"
+    p.write_text("ruta,tramo_min,tramo_mov_min,permanencia_min,salida_origen\n"
+                 "R1,100,90,50,2026-12-02 08:00:00\n"
+                 "R1,200,180,70,2026-11-20 08:00:00\n", encoding="utf-8")
+    pools, _n, info = _leer_pools_csv(p, {"R1": ""}, 30)
+    assert pools["R1"][0] == [100.0, 200.0]   # columna clásica, sin filtro, sin cortes nuevos
+    assert info["sin_medida"] == 0
+    assert info["tramo_min_media"] == pytest.approx(150.0)   # ref post-filtros = misma población
