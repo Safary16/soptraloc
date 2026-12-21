@@ -71,6 +71,18 @@ def _perfil_no_uniforme_activo() -> bool:
     return _micro_paradas_activo() or _campo_velocidades_activo()
 
 
+def _fijar_perfil_micro(radar, tabla):
+    """Cuelga un perfil de micro-paradas al radar, vaciando la cache por intervalo (`iv.micro` se
+    muestrea una sola vez). Devuelve el perfil previo para RESTITUIR igual de limpio. (La primera
+    version de este fix paso aislado y fallaba en suite: los intervalos ya venian cacheados con el
+    perfil generico de los tests anteriores.)"""
+    previa = radar._micro
+    radar._micro = tabla
+    for iv in radar._intervalos:
+        iv.micro = None
+    return previa
+
+
 def _micro_paradas_activo() -> bool:
     """Solo la feature de micro-paradas. Distingue 'hay paradas que ver' de 'el perfil no es uniforme'.
 
@@ -297,6 +309,26 @@ class RadarPoolsTest(_BaseRadar):
         """
         variado = _perfil_no_uniforme_activo()
         micro = _micro_paradas_activo()
+        if micro:
+            # COBERTURA EXPLÍCITA (doctrina del explícito + de bandas): el perfil genérico del
+            # contrato sortea ~85 % de piernas SIN paradas (densidad honesta 0,152/pierna) y el
+            # forzado 1-cada-3 que garantizaba este test se BORRÓ por ley (dictamen 35). El test
+            # necesita VER paradas en SUS tramos: se le cuelga a su radar un perfil EXPLÍCITO con
+            # cuentas/duraciones que cubren la pierna (fraccion_max 0,6 de tapa) y se RESTITUYE al
+            # salir (addCleanup corre aunque falle): cobertura para el test, no mundo endulzado.
+            from sim.micro_paradas import MicroParadas
+            previa = _fijar_perfil_micro(self.radar, MicroParadas({
+                "version": 2,
+                "fuente": "test: perfil explicito de cobertura (cuentas garantizadas; no observacion)",
+                "duraciones_min": [1.0, 2.0],
+                "n_micro_por_pierna": [9, 9, 9],
+                "ventana_por_pierna": [1.0, 15.0, 90.0],
+                "km_por_pierna": [0.1, 1.5, 9.0],
+                "muestra": {"sintetico": True, "camiones": 1},
+                "cortes": {},
+                "fraccion_parado_p95": 0.6,
+            }, "(test-cobertura-micro)"))
+            self.addCleanup(_fijar_perfil_micro, self.radar, previa)
         uniforme_por_celda = not _campo_velocidades_activo()
         coords = _grilla_coords(self.datos.topologia)
         cob = self.radar.cobertura()
