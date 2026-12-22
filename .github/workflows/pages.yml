@@ -25,6 +25,9 @@ concurrency:
 
 jobs:
   publicar:
+    # El entorno github-pages tiene branch_policy: solo main despliega. En una rama el job ni
+    # corre, para que el check del PR no muestre un rojo que en realidad es "aun no es el momento".
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +37,7 @@ jobs:
           path: panel
 
   desplegar:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     needs: publicar
     runs-on: ubuntu-latest
     environment:
