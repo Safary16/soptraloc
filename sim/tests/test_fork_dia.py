@@ -1,10 +1,14 @@
 """Tests del FORK VERIFICADO — el contrato es el NOMBRE del test: clonar + REPRODUCIR.
 
-Si `partida_en_fork` no reproduce, métrico por métrico, la misma partida corrida en el proceso
-padre, el día ABORTA. Esto reemplaza al `deepcopy`, que 'corre el reloj, no la física' (copia
-terminaba el día en 306 ticks con 0/31 desenlaces con cualquier semilla = la fábula del artefacto
-`55_repro_deepcopy_fantasma.py`). deepcopy = prohibido como atajo de juez; fork verificado = único
-camino canónico.
+Si `partida_en_fork` (o `partida_desde_env_vivo`) no reproduce, métrico por métrico, la misma
+partida corrida en el proceso padre, el día ABORTA. deepcopy = prohibido como atajo de juez
+('corre el reloj, no la física': la copia terminaba 306 ticks con 0/31 desenlaces con cualquier
+semilla = la fábula del artefacto `55_repro_deepcopy_fantasma.py`).
+
+Acá el test 3 (padre sano) NO es vacío: le pasa el `env` VIVO al fork y después comprueba que el
+padre ve exactamente el mismo reloj y sigue jugando su día. El test 4 bifurca a mitad de jornada
+(50 ticks de `historia`) = el escenario donde el fantasma del deepcopy apareció en `campo` (los
+contadores, `_fin_programado` y predictores memoizados jugando).
 """
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ import pytest
 from sim.config import SimConfig
 from sim.env import TorreEnv
 from sim.folio import NO_OP, jugar_partida
-from sim.fork_dia import partida_en_fork
+from sim.fork_dia import partida_desde_env_vivo, partida_en_fork
 
 SEED = 20261220
 
@@ -60,12 +64,37 @@ def test_fork_es_determinista_entre_dos_llamadas(datos_sinteticos, coords):
     assert _medida(a) == _medida(b)
 
 
-def test_el_padre_sigue_sano_tras_fork(datos_sinteticos, coords):
-    """El padre puede seguir jugando su día después de soltar un fork (el hijo muta su copia COW)."""
+def test_env_vivo_se_hereda_intacto_y_el_padre_sigue_jugando_su_dia(datos_sinteticos, coords):
+    """Test NO vacío: le pasa el `env` VIVO al fork y comprueba que el padre no se mueve (COW)."""
     fabrica = _fabrica(datos_sinteticos, coords)
     env_padre = fabrica(SEED)
-    _ = partida_en_fork(fabrica, [], NO_OP, SEED)
-    assert not env_padre.done, "el fork debe dejar al padre exactamente como estaba"
-    _obs, _r, _done, _info = env_padre.step(NO_OP)
+    for _ in range(20):
+        if env_padre.done:
+            break
+        env_padre.step(NO_OP)
+    reloj_antes = (float(env_padre._t), int(getattr(env_padre.engine, "t", 0)))
+    _ = partida_desde_env_vivo(env_padre, NO_OP, semilla=SEED)
+    reloj_despues = (float(env_padre._t), int(getattr(env_padre.engine, "t", 0)))
+    assert reloj_antes == reloj_despues, "el fork mutó el reloj del padre (COW inservible)"
+    _obs, _r, _done, _info = env_padre.step(NO_OP)   # el padre sigue jugando SU día
     assert _obs is not None
     env_padre.cerrar()
+
+
+def test_fork_a_mitad_del_dia_reproduce_al_vivo(datos_sinteticos, coords):
+    """Escenario del fantasma: 50 ticks de `historia` antes de bifurcar + `accion` = desenlace exacto."""
+    fabrica = _fabrica(datos_sinteticos, coords)
+    historia = [NO_OP] * 50
+    accion = NO_OP
+    vivo = jugar_partida(fabrica, historia, accion, SEED)
+    env_mid = fabrica(SEED)
+    for accion_pasada in historia:
+        if env_mid.done:
+            break
+        env_mid.step(accion_pasada)
+    clon = partida_desde_env_vivo(env_mid, accion, semilla=SEED,
+                                  umbral_gap_min=vivo.umbral_gap_min, tope_pasos=vivo.pasos + 1)
+    assert _medida(clon) == _medida(vivo), (
+        f"el fork a mitad del día NO reprodujo al vivo: clon={_medida(clon)} "
+        f"vivo={_medida(vivo)}"
+    )
