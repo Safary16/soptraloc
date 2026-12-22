@@ -574,7 +574,7 @@ class TorreEnv:
                 for k, v in eng.bloqueos.items()
                 if v - antes_bloqueos.get(k, 0) > 0
             }
-            return {"origen": "motor", "motivo": next(iter(nuevos), "RECHAZADA")}
+            return {"origen": "motor", "motivo": next(iter(sorted(nuevos)), "RECHAZADA")}
         return None
 
     # ------------------------------------------------------------------ recompensa
