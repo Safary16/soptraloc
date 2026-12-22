@@ -61,6 +61,9 @@ def test_fork_reproduce_el_desenlace_del_dia_vivo_exacto(datos_sinteticos, coord
         f"el fork NO reprodujo el desenlace del día vivo: clon={_medida(clon)} "
         f"vivo={_medida(vivo)}"
     )
+    assert clon.pasos == vivo.pasos, (
+        "día completo desde tick 0 = `pasos` es comparable y debe coincidir (fuerza extra)"
+    )
 
 
 def test_fork_es_determinista_entre_dos_llamadas(datos_sinteticos, coords):
@@ -69,6 +72,7 @@ def test_fork_es_determinista_entre_dos_llamadas(datos_sinteticos, coords):
     a = partida_en_fork(fabrica, [], NO_OP, SEED)
     b = partida_en_fork(fabrica, [], NO_OP, SEED)
     assert _medida(a) == _medida(b)
+    assert a.pasos == b.pasos, "dos forks del mismo día = también el conteo de pasos idéntico"
 
 
 def test_env_vivo_se_hereda_intacto_y_el_padre_sigue_jugando_su_dia(datos_sinteticos, coords):
