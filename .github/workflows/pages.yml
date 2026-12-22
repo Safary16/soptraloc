@@ -1,0 +1,44 @@
+name: Deploy del panel de simulación a GitHub Pages
+
+# Autorizado por Safari (dictamen 39): el panel de observación es vitrina pública.
+# Publica SOLO `panel/` — mundo sintético determinista con sello `es_simulacion=TRUE` y
+# guardarrail de PII en `sim/tests/test_panel_pii.py`. No interviene los jobs de backend
+# ni el anti-fuga: es un archivo aparte, activado por rutas propias.
+# Deploy moderno (build_type=workflow) porque la API legacy de Pages solo acepta `/` o `/docs`.
+
+on:
+  push:
+    branches: [main, feat/panel-fase1]
+    paths:
+      - 'panel/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-panel
+  cancel-in-progress: true
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: panel
+
+  desplegar:
+    needs: publicar
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.salida.outputs.page_url }}
+    steps:
+      - id: salida
+        uses: actions/deploy-pages@v4
