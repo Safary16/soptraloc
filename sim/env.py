@@ -75,9 +75,57 @@ from .radar import FASES_MOVIMIENTO, Observacion, RadarDelDia, _Intervalo
 from .scenarios import generar_mundo
 from .world import Mundo
 
-__all__ = ["TorreEnv"]
+__all__ = ["TorreEnv", "RESTRICCIONES_P4", "K_SATURACION_MEDIDO", "FRANJA_SATURACION_MIN",
+           "MOTIVOS_INFORMATIVOS"]
 
 NO_OP = 0
+
+# --------------------------------------------------------------------------- tabla de restricciones (P4/D2 §3)
+# Una fila = un NOMBRE de la mesa declarada en `reportes/p4_d2_diseno_v0_20261221.md` §3 y = un TEST
+# en `sim/tests/test_restricciones_p4.py`. `codigo` es lo que devuelve el mundo (env o motor);
+# `aplica` dice QUIEN la aplica (el env, el motor `GuardRails`, o el cargador del mundo GPS).
+# Son LIMITES DEL MUNDO: nunca entran a la recompensa (dictamen de encuadre).
+RESTRICCIONES_P4: Tuple[Tuple[str, str, str, str], ...] = (
+    ("una_OS_activa", "UNA_OS_ACTIVA", "motor",
+     "un camion no tiene dos tramos VIVOS a la vez: el motor SERIALIZA las piernas. La mascara lo "
+     "avisa (informativo, ver MOTIVOS_INFORMATIVOS) pero nunca bloquea: prohibirlo borrar los dias "
+     "de varias piernas por camion, que son la norma medida (~6 piernas/camion)"),
+    ("no_doble_viaje", "CAMION_NO_DISPONIBLE", "motor",
+     "un servicio no se asigna a dos camiones a la vez: `s.camion` es un slot unico y proponer "
+     "el mismo camion devuelve CAMION_NO_DISPONIBLE"),
+    ("no_retroceso", "MAX_RE_PIVOTES", "motor",
+     "tope de re-pivotes por servicio (`max_re_pivotes=2`) + anti A->B->A (`ANTI_LOOP_ABA`)"),
+    ("congelado_45min", "CONGELADO", "env",
+     "dentro de los 45 min previos a `ready_t` no se mueve nada"),
+    ("expo_intocable", "EXPO_INMUTABLE", "env",
+     "los servicios EXPO jamas se mueven"),
+    ("cooldown_15min", "COOLDOWN", "env",
+     "minimo `cooldown_min` (15) entre cambios del mismo servicio"),
+    ("costo_cambio_20min", "HUECO_DECLARADO", "motor",
+     "NO IMPLEMENTADA: el costo de 20 min por re-asignacion no esta en el motor. Encenderlo es "
+     "decision con re-baseline (cambia el mundo). El test fija el comportamiento de hoy para que "
+     "nadie lo declare aplicado en silencio."),
+    ("solo_programados_asignados", "NO_PIVOTABLE_ESTADO", "motor",
+     "solo se pivotea lo que esta en `asignado` (y tipo `imp`: `NO_PIVOTABLE_TIPO`)"),
+    ("cero_geometria_relleno", "ValueError", "mundo_gps",
+     "mover exige tramo con geometria medida: `MundoGPS.geometria()` revienta si no hay traza "
+     "(ley del dictamen 12); jamas se rellena con recta"),
+    ("no_saturar_par_franja", "SATURACION_PAR_FRANJA", "env",
+     "unidad no entra en (corredor sin direccion, franja de 30 min) si ya hay K unidades en "
+     "trnsito. K medido en el corpus de desarrollo = 2 (p99 = max de 1.679 slots). Apagada por "
+     "defecto: encenderla cambia el mundo y pide re-baseline."),
+)
+
+#: Motivos que la mascara devuelve PARA INFORMAR pero que `step` NO bloquea. Duro = el mundo no lo
+#: deja pasar; informativo = el mundo lo hace igual (el motor serializa) y conviene que el agente lo
+#: vea con sus consecuencias. Sin esta distincion la mascara seria un arbol si-entonces disfrazado.
+MOTIVOS_INFORMATIVOS: frozenset = frozenset({"UNA_OS_ACTIVA"})
+
+#: Tope medido de `no_saturar_par_franja`. Fuente: reportes/pre_poder_concurrencia_20261221.md
+#: (instrumento campo_v1_work/43_): 730 travesias, 334 corredores, 1.679 slots, media 1,014,
+#: p50/p90/p95 = 1, p99 = maximo = 2, solo 1,43 % de slots con >= 2 camiones.
+K_SATURACION_MEDIDO = 2
+FRANJA_SATURACION_MIN = 30.0
 
 
 # ---------------------------------------------------------------------------------------
@@ -241,6 +289,10 @@ class TorreEnv:
         cadencia_s: cadencia de los fijos de radar por camion (segundos).
         congelado_min: limite del mundo "no se mueve dentro de los N min previos a la salida".
         shaping / gamma: muleta potential-based OPCIONAL (apagada por defecto).
+        saturacion_par_franja: aplica `no_saturar_par_franja` (K medido = 2) como limite duro del
+             env. **Apagada por defecto**: encenderla cambia el mundo y exige re-baseline de las
+             huellas. `franja` = bloque de 30 min del reloj del dia (minutos desde medianoche).
+        k_saturacion: tope K (default `K_SATURACION_MEDIDO`).
         predictor: `TimePredictor` para el motor (default `TablaMedianasPredictor`).
         coords: pseudo -> (lat, lng) para el radar cuando no hay anclas de campo.
         politica_base: `Policy` (o fabrica `mundo -> Policy`) que pone el `assign`.
@@ -251,7 +303,8 @@ class TorreEnv:
                  estrato: str = "normal", paso_min: float = 5.0, cadencia_s: int = 60,
                  congelado_min: float = 45.0, shaping: bool = False, gamma: float = 0.99,
                  predictor: Any = None, coords: Optional[Dict[str, Tuple[float, float]]] = None,
-                 politica_base: Any = None) -> None:
+                 politica_base: Any = None, saturacion_par_franja: bool = False,
+                 k_saturacion: int = K_SATURACION_MEDIDO) -> None:
         if float(paso_min) <= 0.0:
             raise ValueError("paso_min debe ser positivo")
         if int(cadencia_s) <= 0:
@@ -266,6 +319,12 @@ class TorreEnv:
         self.shaping = bool(shaping)
         self.gamma = float(gamma)
         self.coords = coords
+        # Limite del mundo medido (dictamen 40): se aplica SOLO si se enciende explicitamente.
+        # Apagada por defecto = el mundo de las huellas certificadas no cambia un segundo.
+        self.saturacion_par_franja = bool(saturacion_par_franja)
+        self.k_saturacion = int(k_saturacion)
+        if self.k_saturacion < 1:
+            raise ValueError("k_saturacion debe ser >= 1")
         self._predictor = predictor
         self._politica_base = politica_base
 
@@ -395,6 +454,99 @@ class TorreEnv:
             return "COOLDOWN"
         return None
 
+    # --------------------------------------------------- corredor/franja (limite medido, K=2)
+    @staticmethod
+    def _corredor(origen: Optional[str], destino: Optional[str]) -> Optional[Tuple[str, str]]:
+        """Corredor SIN direccion: los dos sentidos comparten la calzada (la congestion es fisica)."""
+        if not origen or not destino or origen == destino:
+            return None
+        return (origen, destino) if origen <= destino else (destino, origen)
+
+    def franja_actual(self) -> float:
+        """Inicio de la franja de 30 min del reloj del dia (minutos desde medianoche)."""
+        return float(int(self._t // FRANJA_SATURACION_MIN) * int(FRANJA_SATURACION_MIN))
+
+    def unidades_en_corredor(self, corredor: Tuple[str, str], *, excepto: Optional[str] = None) -> int:
+        """Camiones EN TRANSITO por ese corredor en el instante observado (verdad del motor)."""
+        eng = self.engine
+        assert eng is not None
+        n = 0
+        for cam in eng.camiones:
+            if excepto is not None and cam.id == excepto:
+                continue
+            if cam.fase not in FASES_MOVIMIENTO:
+                continue
+            if self._corredor(cam.fase_origen, cam.fase_destino) == corredor:
+                n += 1
+        return n
+
+    def _motivo_saturacion(self, servicio: Any, camion: Any) -> Optional[str]:
+        corredor = self._corredor(servicio.origen, servicio.destino)
+        if corredor is None:                     # tramo sobre si mismo: no hay corredor que saturar
+            return None
+        if self.unidades_en_corredor(corredor, excepto=getattr(camion, "id", None)) >= self.k_saturacion:
+            return "SATURACION_PAR_FRANJA"
+        return None
+
+    def _motivo_limite(self, servicio: Any, camion: Any, ahora: float) -> Optional[str]:
+        """Limites duros del env sobre (servicio, camion, ahora). Camino UNICO para step y mascara."""
+        motivo = self._rechazo_env(servicio, ahora)
+        if motivo is not None:
+            return motivo
+        if self.saturacion_par_franja:
+            return self._motivo_saturacion(servicio, camion)
+        return None
+
+    # --------------------------------------------------------------- mascara (consulta sin mutar)
+    def motivo_rechazo_accion(self, accion: int) -> Optional[Dict[str, str]]:
+        """Por que el mundo rechazaria `accion` en el instante actual. None = pasaria.
+
+        ES UNA CONSULTA: no escribe el mundo, no avanza el reloj y no cuenta re-pivotes. Reusa los
+        MISMOS instrumentos que `step` (`_motivo_limite` y `GuardRails.validar_cambio`; cero
+        re-implementacion). La mascara es INFORMATIVA: el espacio de accion NO se poda, para que el
+        agente aprenda los limites intentandolos (nota de diseno del modulo).
+        """
+        if self.engine is None or self._obs is None:
+            raise RuntimeError("motivo_rechazo_accion sin reset()")
+        a = int(accion)
+        if a == NO_OP:
+            return None
+        if a < 0 or a >= self.n_acciones:
+            return {"origen": "env", "motivo": "ACCION_INVALIDA"}
+        i, j = divmod(a - 1, self.n_camiones)
+        sid, cid = self.servicio_ids[i], self.camion_ids[j]
+        eng = self.engine
+        servicio, camion = eng.svc_by_id.get(sid), eng.cam_by_id.get(cid)
+        if servicio is None or camion is None:
+            return {"origen": "env", "motivo": "ACCION_INVALIDA"}
+        motivo = self._motivo_limite(servicio, camion, self._t)
+        if motivo is not None:
+            return {"origen": "env", "motivo": motivo}
+        ch = Cambio(sid, "reasignar", 1.0, camion_id=cid)
+        motivo_motor = eng.guard.validar_cambio(servicio, ch, camion, self._t)
+        if motivo_motor is not None:
+            return {"origen": "motor", "motivo": motivo_motor}
+        # Los duros mandan sobre los informativos: si el mundo lo deja pasar, se avisa lo que viene.
+        # `una_OS_activa`: el camion tiene un tramo vivo que termina despues de que el servicio este
+        # listo. El motor lo SERIALIZA (no es un rechazo): ver `MOTIVOS_INFORMATIVOS`.
+        if self.radar is not None and camion.fase in FASES_MOVIMIENTO:
+            fin = self.radar._fin_programado(camion.idx)
+            if fin is not None and float(servicio.ready_t) < float(fin) - _EPS:
+                return {"origen": "env", "motivo": "UNA_OS_ACTIVA"}
+        return None
+
+    def acciones_validas(self) -> Tuple[Optional[str], ...]:
+        """Mascara del dia en el instante actual: un motivo por indice de accion (None = legal).
+
+        Longitud = `n_acciones`. El indice 0 (no-op) siempre es legal. Puede traer motivos
+        INFORMATIVOS (`MOTIVOS_INFORMATIVOS`), que no impiden intentar la accion.
+        """
+        salida: list = [None]
+        for a in range(1, self.n_acciones):
+            rechazo = self.motivo_rechazo_accion(a)
+            salida.append(None if rechazo is None else str(rechazo["motivo"]))
+        return tuple(salida)
+
     def _aplicar_accion(self, accion: int, ahora: float) -> Optional[Dict[str, str]]:
         """Traduce el indice a un `Cambio` y lo somete al mundo. Devuelve el rechazo (o None)."""
         if accion == NO_OP:
@@ -409,7 +561,7 @@ class TorreEnv:
         camion = eng.cam_by_id.get(cid)
         if servicio is None or camion is None:
             return {"origen": "env", "motivo": "ACCION_INVALIDA"}
-        motivo = self._rechazo_env(servicio, ahora)
+        motivo = self._motivo_limite(servicio, camion, ahora)
         if motivo is not None:
             return {"origen": "env", "motivo": motivo}
 
