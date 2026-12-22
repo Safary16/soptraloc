@@ -41,8 +41,15 @@ def _fabrica(datos, coords):
 
 
 def _medida(p):
+    """Métricas de REPRODUCIBILIDAD (contratos: mismas si el desenlace coincide).
+
+    `pasos` queda FUERA de la reproducibilidad: un fork a mitad de jornada juega desde ahí al cierre
+    (donde `jugar_partida` cuenta también los ticks de la historia pagada antes). Lo que se mide es
+    el desenlace (`n_en_ventana` y compañeros), por lo mismo que tu TESTIGO de Flaco decide con
+    `n_en_ventana` = y nada más.
+    """
     return (p.en_ventana, p.total_main, p.media_gap_min, p.peor_gap_min, p.riesgo_gap,
-            p.pasos, p.cerrado)
+            p.cerrado)
 
 
 def test_fork_reproduce_el_desenlace_del_dia_vivo_exacto(datos_sinteticos, coords):
