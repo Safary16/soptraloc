@@ -29,7 +29,7 @@ from cerebro.entrenar import _fuera_del_repo, _rangos_centrados, aptitud_dia
 from sim import anon_bridge
 from sim.config import SimConfig
 from sim.engine import Engine
-from sim.planning import Proy, cola_de, estado_libre, proyectar_cola
+from sim.planning import Proy, cola_de, estado_libre, p_ok, proyectar_cola
 from sim.policies import GreedyBaselinePolicy, crear_politica
 from sim.predictors import TablaMedianasPredictor
 from sim.scenarios import generar_mundo
@@ -58,7 +58,8 @@ def test_puntaje_es_la_red_sin_ramas_ni_comparaciones():
 
 def test_codificacion_del_candidato_es_aritmetica():
     prohibidos = (ast.If, ast.IfExp, ast.For, ast.While, ast.Match)
-    for func in (cp._estaticas, cp._recorte, cp._globales, cp._exceso_esperado, cp._perdida, cp._perdidas):
+    for func in (cp._estaticas, cp._recorte, cp._globales, cp._exceso_esperado, cp._perdida, cp._perdidas,
+                 cp._cita, cp._p_citas):
         hallados = [type(n).__name__ for n in ast.walk(_arbol(func)) if isinstance(n, prohibidos)]
         assert not hallados, f"{func.__name__} ramifica sobre el estado: {hallados}"
 
@@ -77,11 +78,14 @@ def test_entradas_y_arquitectura_cuadran():
     X = np.random.default_rng(0).normal(size=(7, cp.N_ENTRADAS))
     q = cp.puntuar(X, cp.prior())
     assert q.shape == (7,)
-    # el prior puntua exactamente el valor esperado de la mision (v2): llegadas en ventana esperadas
-    # del sistema menos la perdida esperada por atraso del sistema (regla del CD)
-    esperado = (X[:, cp._I["p_ok"]] + X[:, cp._I["d_cola"]] + X[:, cp._I["ganancia_origen"]]
+    # el prior puntua exactamente el valor esperado del folio (v2.1, anclado en la hora programada):
+    # llegadas a la hora esperadas del sistema menos la perdida esperada por atraso desde la cita
+    esperado = (X[:, cp._I["p_cita"]] + X[:, cp._I["d_cola_cita"]] + X[:, cp._I["ganancia_origen_cita"]]
                 - X[:, cp._I["perdida"]] - X[:, cp._I["d_cola_perdida"]] + X[:, cp._I["ganancia_origen_perdida"]])
     assert np.allclose(q, esperado)
+    # p_ok (cierre de la ventana simulada) queda como entrada y mascara del motor, con peso 0 al partir
+    _, _, _, w, _ = cp.desempacar(cp.prior())
+    assert w[cp._I["p_ok"]] == 0.0 and w[cp._I["d_cola"]] == 0.0 and w[cp._I["ganancia_origen"]] == 0.0
 
 
 def test_la_seleccion_no_compara_el_estado_contra_numeros_escritos_a_mano():
@@ -122,11 +126,15 @@ def test_orden_de_las_entradas_estaticas(datos_sinteticos, pred):
     s, c = e.pendientes()[0], e.disponibles()[0]
     pr = Proy(s.id, e.ahora + 60.0, s.ventana[1] - 30.0, 20.0, 0.123, e.ahora + 300.0, 25.0)
     est = cp._estaticas(e, s, c, 1, 3, pr, -0.5, 0.7, 1.0, (0.1, 0.2, 0.3),
-                        perdida=0.4, d_cola_perdida=0.9, ganancia_origen_perdida=-0.2)
+                        perdida=0.4, d_cola_perdida=0.9, ganancia_origen_perdida=-0.2,
+                        p_cita=0.31, d_cola_cita=-0.6, ganancia_origen_cita=0.25)
     assert est.shape == (cp.N_ESTATICAS,)
     assert est[cp._I["perdida"]] == 0.4
     assert est[cp._I["d_cola_perdida"]] == 0.9
     assert est[cp._I["ganancia_origen_perdida"]] == -0.2
+    assert est[cp._I["p_cita"]] == 0.31
+    assert est[cp._I["d_cola_cita"]] == -0.6
+    assert est[cp._I["ganancia_origen_cita"]] == 0.25
     assert est[cp._I["p_ok"]] == 0.123
     assert est[cp._I["holgura_h"]] == pytest.approx(0.25)
     assert est[cp._I["espera_inicio_h"]] == pytest.approx(0.25)
@@ -320,9 +328,12 @@ def test_entrenador_no_escribe_dentro_del_repo():
 
 
 def test_recompensas():
-    m = {"n_en_ventana": 20.0, "atraso_medio_min": 30.0, "n_llegadas": 24.0, "perdida_atraso_eq": 3.5}
-    # vigente (Seba 23-12): en ventana - perdida por atraso con 1 h tarde = rechazado
-    assert aptitud_dia(m) == pytest.approx(20.0 - 3.5)
+    m = {"n_en_ventana": 20.0, "atraso_medio_min": 30.0, "n_llegadas": 24.0, "perdida_atraso_eq": 3.5,
+         "n_en_hora": 14.0, "perdida_cita_eq": 6.25}
+    # vigente (Seba 23-12 09:39): a la hora programada - perdida por atraso desde la cita (1 h = rechazado)
+    assert aptitud_dia(m) == pytest.approx(14.0 - 6.25)
+    assert aptitud_dia(m, recompensa="cita") == pytest.approx(7.75)
+    # v2: desde el cierre de la ventana simulada, reproducible
     assert aptitud_dia(m, recompensa="rechazo") == pytest.approx(16.5)
     # mision v1 binaria y experimento r01, reproducibles
     assert aptitud_dia(m, recompensa="ventana") == 20.0
@@ -370,7 +381,8 @@ def test_metricas_de_rechazo_cuadran_servicio_por_servicio(datos_sinteticos, pre
 
 
 def test_entradas_de_perdida_cuadran_con_recalculo_directo(datos_sinteticos, pred):
-    """`perdida` y `d_cola_perdida` de cada candidato == recalculo desde cero sobre la cola tentativa."""
+    """`perdida`, `d_cola_perdida`, `p_cita` y `d_cola_cita` de cada candidato == recalculo desde cero sobre
+    la cola tentativa, con la CITA (inicio de la ventana original) como ancla."""
     capt = []
 
     class _Captura(GreedyBaselinePolicy):
@@ -394,11 +406,18 @@ def test_entradas_de_perdida_cuadran_con_recalculo_directo(datos_sinteticos, pre
                     lista = cola[: k.pos] + [s] + cola[k.pos :]
                     proy = cp._proyectar_desde(e, c, tent.libre[c.id], lista)
                     base = cp._proyectar_desde(e, c, tent.libre[c.id], cola)
-                    perd = [cp._perdida(p.eta_cd, p.sigma_cd, x.ventana[1], u) for p, x in zip(proy, lista)]
-                    perd0 = [cp._perdida(p.eta_cd, p.sigma_cd, x.ventana[1], u) for p, x in zip(base, cola)]
+                    perd = [cp._perdida(p.eta_cd, p.sigma_cd, x.ventana_original[0], u) for p, x in zip(proy, lista)]
+                    perd0 = [cp._perdida(p.eta_cd, p.sigma_cd, x.ventana_original[0], u) for p, x in zip(base, cola)]
                     assert k.estaticas[cp._I["perdida"]] == pytest.approx(perd[k.pos])
                     d = sum(perd) - perd[k.pos] - sum(perd0)
                     assert k.estaticas[cp._I["d_cola_perdida"]] == pytest.approx(min(3.0, max(-1.0, d)))
+                    pc = [p_ok(p.eta_cd, p.sigma_cd, x.ventana_original[0]) for p, x in zip(proy, lista)]
+                    pc0 = [p_ok(p.eta_cd, p.sigma_cd, x.ventana_original[0]) for p, x in zip(base, cola)]
+                    assert k.estaticas[cp._I["p_cita"]] == pytest.approx(pc[k.pos])
+                    dh = sum(pc) - pc[k.pos] - sum(pc0)
+                    assert k.estaticas[cp._I["d_cola_cita"]] == pytest.approx(min(1.0, max(-3.0, dh)))
+                    # la cita es mas exigente que el cierre de la ventana simulada
+                    assert pc[k.pos] <= k.pr.p_ok + 1e-12
                     revisados += 1
                     con_perdida += (perd[k.pos] > 0.01) or (abs(d) > 0.01)
     assert revisados > 20, "pocos candidatos revisados: el test no prueba nada"
@@ -406,9 +425,10 @@ def test_entradas_de_perdida_cuadran_con_recalculo_directo(datos_sinteticos, pre
 
 
 def _valor_cola(tent, cid, cola):
-    """Valor esperado de la mision de una cola, recalculado desde cero: sum p_ok - sum perdida."""
+    """Valor esperado del folio de una cola (v2.1), recalculado desde cero: sum p_cita - sum perdida."""
     proy = cp._proyectar_desde(tent.estado, tent.cam[cid], tent.libre[cid], cola)
-    return sum(p.p_ok for p in proy) - sum(cp._perdidas(proy, cola, tent.umbral))
+    return sum(p_ok(p.eta_cd, p.sigma_cd, x.ventana_original[0]) for p, x in zip(proy, cola)) - sum(
+        cp._perdidas(proy, cola, tent.umbral))
 
 
 def test_repivot_el_prior_puntua_el_cambio_de_valor_esperado_del_sistema(datos_sinteticos, pred, monkeypatch):
@@ -423,9 +443,9 @@ def test_repivot_el_prior_puntua_el_cambio_de_valor_esperado_del_sistema(datos_s
             tents.append(self)
 
     th = cp.prior()
-    acotadas = {"d_cola": (-3.0, 1.0), "ganancia_origen": (-1.0, 3.0), "d_cola_perdida": (-1.0, 3.0),
+    acotadas = {"d_cola_cita": (-3.0, 1.0), "ganancia_origen_cita": (-1.0, 3.0), "d_cola_perdida": (-1.0, 3.0),
                 "ganancia_origen_perdida": (-1.0, 3.0)}
-    stats = {"pares": 0, "con_alivio": 0, "recortados": 0}
+    stats = {"pares": 0, "con_alivio": 0, "con_cita": 0, "recortados": 0}
     matriz_orig = cp._matriz
 
     def _matriz_espia(grupos, orden, presion):
@@ -456,6 +476,7 @@ def test_repivot_el_prior_puntua_el_cambio_de_valor_esperado_del_sistema(datos_s
                 assert q[i] - q[i0] == pytest.approx(despues - antes, abs=1e-9)
                 stats["pares"] += 1
                 stats["con_alivio"] += abs(k.estaticas[cp._I["ganancia_origen_perdida"]]) > 1e-3
+                stats["con_cita"] += abs(k.estaticas[cp._I["ganancia_origen_cita"]]) > 1e-3
         return X, refs
 
     monkeypatch.setattr(cp, "_Tentativo", _TentEspia)
@@ -464,6 +485,7 @@ def test_repivot_el_prior_puntua_el_cambio_de_valor_esperado_del_sistema(datos_s
         correr(datos_sinteticos, cp.CerebroPrior(), estrato, 7970 + k, predictor=pred)
     assert stats["pares"] > 20, f"pocos movimientos verificados: {stats}"
     assert stats["con_alivio"] > 0, f"ningun movimiento con alivio de perdida en la cola origen: {stats}"
+    assert stats["con_cita"] > 0, f"ningun movimiento que cambie llegadas a la hora en la cola origen: {stats}"
 
 
 def test_bases_de_la_cola_tentativa_se_refrescan_tras_poner_y_sacar(datos_sinteticos, pred):
@@ -483,6 +505,7 @@ def test_bases_de_la_cola_tentativa_se_refrescan_tras_poner_y_sacar(datos_sintet
         proy = cp._proyectar_desde(tent.estado, tent.cam[cid], tent.libre[cid], tent.cola[cid])
         assert tent.base[cid] == pytest.approx(sum(p.p_ok for p in proy))
         assert tent.base_perdida[cid] == pytest.approx(sum(cp._perdidas(proy, tent.cola[cid], tent.umbral)))
+        assert tent.base_cita[cid] == pytest.approx(sum(cp._p_citas(proy, tent.cola[cid])))
 
     revisados, arranques, movidas = 0, 0, 0
     for e in capt:

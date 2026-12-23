@@ -710,6 +710,11 @@ class Engine:
         u_rech = max(float(cfg.umbral_rechazo_min), 1e-9)
         rechazados = [a for a in atrasos if a >= u_rech - _EPS]
         n_no_ent = n - len(llegadas)
+        # Folio anclado en la CITA (Seba 23-12 09:39: "desde la hora de programacion"): el cliente programa
+        # una hora; en el simulador es el INICIO de la ventana original (antes no se descarga). El cierre de
+        # la ventana es un supuesto del simulador que no existe en la operacion.
+        atrasos_cita = [max(0.0, s.llegada_cd - s.ventana_original[0]) for s in llegadas]
+        rechazados_cita = [a for a in atrasos_cita if a >= u_rech - _EPS]
         expo = [s for s in main if s.tipo_mov == "expo"]
         expo_ok = [s for s in expo if s.llegada_cd is not None and s.llegada_cd <= s.ventana_original[1] + _EPS]
         pivoteados = [s for s in main if s.re_pivotes > 0] if cfg.modo_pivote == "active" else []
@@ -742,6 +747,12 @@ class Engine:
             "n_rechazados": len(rechazados),
             "n_perdidos": len(rechazados) + n_no_ent,
             "perdida_atraso_eq": sum(min(a, u_rech) for a in atrasos) / u_rech + n_no_ent,
+            "n_en_hora": sum(1 for a in atrasos_cita if a <= _EPS),
+            "atraso_cita_medio_min": _media(atrasos_cita),
+            "n_tarde_30_cita": sum(1 for a in atrasos_cita if _EPS < a <= 30.0 + _EPS),
+            "n_rechazados_cita": len(rechazados_cita),
+            "n_perdidos_cita": len(rechazados_cita) + n_no_ent,
+            "perdida_cita_eq": sum(min(a, u_rech) for a in atrasos_cita) / u_rech + n_no_ent,
             "expo_n": len(expo),
             "expo_en_ventana": len(expo_ok),
             "expo_pct_en_ventana": (len(expo_ok) / len(expo)) if expo else None,
