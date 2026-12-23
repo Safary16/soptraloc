@@ -421,6 +421,17 @@ class RadarDelDia:
         self._anclas_mundo_cache: Optional[Dict[str, Tuple[float, float]]] = None
         # Micro-paradas dentro del tramo: OFF si no hay tabla apuntada (mundo idéntico a antes).
         self._micro = cargar_desde_entorno()
+        # BANDA 1-30 materializada en POSICION (r22, decision #49): el mismo instrumento que el costo
+        # de la pieza 6 (timemodel.banda_tramite vía micro_paradas.banda_rachas). Antes las ~lam
+        # rachas/dia eran solo MINUTOS: el observador jamas las dibujaba como pausa y el gate r0 las
+        # contaba 0 ("el generador no produce la banda que cree producir").
+        self._banda_tf = None
+        self._banda_min_min = 1.0
+        if os.environ.get("SOPTRALOC_BANDA_PARADAS", "") == "on":
+            from .timemodel import cargar_banda_1_30
+            _bc = cargar_banda_1_30()
+            self._banda_tf = _bc["tramo_fuera_predio"]
+            self._banda_min_min = float(_bc["banda"]["min_min"])
         self._velocidades: Optional[CampoVelocidades] = cargar_velocidades()
         # Polilíneas observadas: OFF si no hay JSON apuntado (mundo idéntico a antes).
         self._polilineas: Optional[Polilineas] = cargar_polilineas()
@@ -699,17 +710,25 @@ class RadarDelDia:
         if self._celdas_od:
             geo = self._geometria_mundo_gps(iv)
             if geo is None:
-                po = self._topo.nodos[iv.origen].pseudo
-                pdst = self._topo.nodos[iv.destino].pseudo
-                raise ValueError(
-                    f"modo mundo GPS: el tramo {po}->{pdst} no tiene celdas materializadas. Cae acá "
-                    "solo si el mundo publico un servicio que no podia dibujar: el fallback a recta "
-                    "entre anclas esta prohibido en este modo (dictamen 9, condicion b)."
-                )
+                # Sin celdas materializadas la pierna NO existe en el dia: HUECO DECLARADO
+                # (sano juicio Flaco 23-12, orden Safari "resuelvan") en vez de abortar la corrida
+                # entera por un solo servicio no dibujable. El camion queda anclado al nodo de origen,
+                # 0 km inventados, y la duracion comprometida intacta (los trazos que SI se dibujan
+                # siguen siendo todos con traza observada: el sello de "traza > 0" no se toca).
+                geo = self._geometria_interp(iv, max(iv.duracion, _EPS))
+                geo.origen_dato = "hueco_declarado"
+                return geo
             iv.geo = geo
             return geo
         t0 = iv.t0
         dur = max(iv.duracion, _EPS)
+        # P2 (r20, decision Safari 23-12): el puente par->nodos con la curva OBSERVADA manda antes
+        # que la malla vieja de route_cells ("las 4 claves traen rutas que medían otra cosa": su
+        # espina de 224 celdas / 107 km no era el tramo medido del par).
+        geo = self._geometria_traza(iv, dur)
+        if geo is not None:
+            iv.geo = geo
+            return geo
         rid = None
         if self._campo is not None:
             rid = self._campo.route_key(self._topo.nodos[iv.origen].pseudo, self._topo.nodos[iv.destino].pseudo)
@@ -826,7 +845,82 @@ class RadarDelDia:
         self._geo_cache[clave] = geo
         return geo
 
+    def _geometria_traza(self, iv: _Intervalo, dur: float) -> Optional[_Geometria]:
+        """Curva OBSERVADA del puente par->nodos (31_polilineas_a_nodos + SOPTRALOC_POLILINEAS).
+
+        P2 de la r20 (decision Safari 23-12): la geometria es SOLO la polilinea medida — km reales
+        por haversine sobre la traza, nunca recta —, `origen_dato="traza"`, `enlace=True`. La
+        velocidad por segmento sale del campo de velocidades de la celda h3 del punto medio (con su
+        cadena de fallbacks de capa) REESCALADA por k para integrar exactamente D: misma convencion
+        del modo mundo-GPS (dictamen D3: una variable a la vez; la llegada del libro no se mueve).
+        Sin polilinea observada del par devuelve None y la cadena sigue (malla vieja -> hueco).
+        """
+        if self._polilineas is None:
+            return None
+        po = self._topo.nodos[iv.origen].pseudo
+        pdst = self._topo.nodos[iv.destino].pseudo
+        if po == pdst:
+            return None
+        pts = self._polilineas.camino(po, pdst)
+        if pts is None or len(pts) < 2:
+            return None
+        clave = ("traza", po, pdst, iv.duracion)
+        cache = self._geo_cache.get(clave)
+        if cache is not None:
+            return cache
+        cum: List[float] = [0.0]
+        for (la, lb), (ma, mb) in zip(pts[:-1], pts[1:]):
+            cum.append(cum[-1] + 1000.0 * _haversine_km(la, lb, ma, mb))
+        inicio = cum[:-1]
+        largo = [cum[i + 1] - cum[i] for i in range(len(pts) - 1)]
+        dist_total = cum[-1]
+        if dist_total <= _EPS:
+            return None
+        dur = max(dur, _EPS)
+        vel_m: List[float] = []
+        import h3  # dependencia del venv de ML (igual que _centro_de_celda)
+        for i in range(len(pts) - 1):
+            la_m = (pts[i][0] + pts[i + 1][0]) / 2.0
+            ln_m = (pts[i][1] + pts[i + 1][1]) / 2.0
+            v = 15.0  # respaldo declarado: sin campo de velocidades, tramo urbano moderado
+            if self._velocidades is not None:
+                try:
+                    celda = h3.latlng_to_cell(la_m, ln_m, 8)
+                except Exception:  # noqa: BLE001 - sin h3 valida no hay celda que cotizar
+                    celda = ""
+                if celda:
+                    v = self._velocidades.velocidad(self._rng, ("traza", po, pdst, i), celda)
+            vel_m.append(min(_VEL_MAX, max(_VEL_MIN, float(v))))
+        t_raw = sum(0.06 * m / v for m, v in zip(largo, vel_m))
+        if t_raw <= 0.0:
+            return None
+        k = dur / t_raw  # reescalado: la integral de tiempo queda EXACTAMENTE en D (contrato de llegada)
+        vel_obs = [min(_VEL_MAX * 1000.0, max(_VEL_MIN / 1000.0, v / k)) for v in vel_m]
+        geo = _Geometria("traza", pts, cum, inicio, largo, vel_obs, enlace=True)
+        self._geo_cache[clave] = geo
+        return geo
+
     def _geometria_interp(self, iv: _Intervalo, dur: float) -> _Geometria:
+        # REGLA M5/M4 (Flaco->Safari 22-12-2026, aplicada 23-12 con sano juicio): la recta entre
+        # anclas es geometria inventada y causa dominante del desvio de M5 (interp aporta 85-100 %
+        # del error del peor sector; ver m5_interp_vs_campo.md y origen_radar_m5.md). "La pierna no
+        # existe en el dia": cuando el mundo TRAE malla (campo o celdas_od) un par sin enlace NO se
+        # dibuja recta, entra como HUECO DECLARADO: camion anclado al nodo de origen, 0 km
+        # inventados, 0 km/h (tramo degenerado de rumbo 0, tolerado por _Geometria), y la cuenta de
+        # tiempos del libro intacta (la llegada respeta la duracion comprometida). La recta solo
+        # queda como render de SPEC para mundos totalmente SIN datos (los 6 tests obligatorios de la
+        # spec de tracking corren "sin campo" y la spec exige trazado continuo). Opt-in de
+        # exploracion / mundo viejo: SOPTRALOC_RECTA_OK=1.
+        if (self._campo is not None or self._celdas_od) and os.environ.get("SOPTRALOC_RECTA_OK", "") != "1":
+            clave_h = ("hueco", iv.origen, iv.destino, iv.duracion)
+            hueco = self._geo_cache.get(clave_h)
+            if hueco is not None:
+                return hueco
+            (lat_a, lng_a), _oa = self._coords_de_nodo(iv.origen)
+            hueco = _Geometria("hueco_declarado", [(lat_a, lng_a), (lat_a, lng_a)],
+                               [0.0, 0.0], [0.0], [0.0], [0.0], enlace=False)
+            self._geo_cache[clave_h] = hueco
+            return hueco
         clave = ("interp", iv.origen, iv.destino, dur)
         cache = self._geo_cache.get(clave)
         if cache is not None:
@@ -852,7 +946,9 @@ class RadarDelDia:
             return None
         clave = (iv.camion, iv.t0, iv.origen, iv.destino)
         if iv.micro is None:
-            iv.micro = self._micro.perfil(self._rng, clave, iv.duracion, geo.dist_total_m)
+            iv.micro = self._micro.perfil(self._rng, clave, iv.duracion, geo.dist_total_m,
+                                          banda_tf=self._banda_tf,
+                                          banda_min_min=self._banda_min_min)
         if iv.micro and clave not in self._micro_vistos:
             self._micro_vistos.add(clave)
             r = self._micro_resumen.setdefault(iv.camion, [0.0, 0.0])
@@ -898,7 +994,7 @@ class RadarDelDia:
         }
 
     # ---------------------------------------------------------------- puntos
-    def _punto(self, camion_idx: int, t: float) -> PuntoRadar:
+    def _punto(self, camion_idx: int, t: float, feed: bool = True) -> Optional[PuntoRadar]:
         cams, _servs = self._estado(t)
         fase, fase_inicio, fase_origen, fase_destino, loc, _bloqueado = cams[camion_idx]
         iv = None
@@ -906,6 +1002,13 @@ class RadarDelDia:
             iv = self._intervalo_de(camion_idx, t)
         if iv is not None:
             geo = self._geometria(iv)
+            if feed and geo.origen_dato == "hueco_declarado":
+                # P1 (r20, decision Safari 23-12, feed-gap v2): la pierna sin datos NO existe en el
+                # dia, asi que tampoco en la cinta del observador. Una caida real de señal GPS no
+                # genera ticks: un dato inexistente no se materializa ni siquiera quieto en el
+                # origen (r19 lo habia hecho y eso inflaba las estancias: M4 323 min vs 0,8 real).
+                # `punto_en` (introspeccion) responde con el ultimo fix conocido via feed=False.
+                return None
             tau = min(max(t - iv.t0, 0.0), iv.duracion)
             parado = False
             perfil = self._perfil_micro(iv, geo)
@@ -940,7 +1043,7 @@ class RadarDelDia:
         self._finalizar()
         if camion_id not in self._cadencia:
             raise KeyError(f"camion desconocido: {camion_id}")
-        return self._punto(self._ids.index(camion_id), float(t))
+        return self._punto(self._ids.index(camion_id), float(t), feed=False)
 
     # ---------------------------------------------------------------- observaciones
     def _refrescar(self) -> None:
@@ -979,7 +1082,9 @@ class RadarDelDia:
                 cad = self._cadencia[cid]
                 n_fijo = int(t / cad + _EPS)
                 t_fijo = min(max(n_fijo * cad, 0.0), max(t, 0.0))
-            puntos.append(self._punto(i, t_fijo))
+            p = self._punto(i, t_fijo)
+            if p is not None:  # feed-gap P1: tramo no dibujable = sin tick (senal caida)
+                puntos.append(p)
         return Observacion(t=t, puntos=tuple(puntos), promesas=self._promesas(t))
 
     def tick_desde(self, t0: float) -> Iterator[Observacion]:
@@ -1011,17 +1116,19 @@ class RadarDelDia:
         """Estadisticas de procedencia de las fases de movimiento del dia (sin PII)."""
         self._finalizar()
         detalle = []
-        n_campo = n_traza = n_interp = n_sin_h3 = 0
+        n_campo = n_traza = n_interp = n_sin_h3 = n_hueco = 0
         pares: Dict[Tuple[str, str], str] = {}
         for iv in self._intervalos:
             geo = self._geometria(iv)
             if geo.enlace:
                 # puede venir de la malla ("campo") o de la traza observada ("traza"); ambos tienen
                 # enlace en route_cells, y esa es la cuenta que compara con el puente (b).
-                if geo.origen_dato == "traza":
+                if geo.origen_dato in ("traza", "gps_traza"):
                     n_traza += 1
                 else:
                     n_campo += 1
+            elif geo.origen_dato == "hueco_declarado":
+                n_hueco += 1
             else:
                 n_interp += 1
                 rid = self._campo.route_key(
@@ -1044,9 +1151,10 @@ class RadarDelDia:
             "n_traza": n_traza,
             "n_interp": n_interp,
             "n_interp_sin_h3": n_sin_h3,
+            "n_hueco_declarado": n_hueco,
             "pares_unicos": len(pares),
-            "pares_con_enlace": sum(1 for v in pares.values() if v in ("campo", "traza")),
-            "pares_interp": sum(1 for v in pares.values() if v not in ("campo", "traza")),
+            "pares_con_enlace": sum(1 for v in pares.values() if v in ("campo", "traza", "gps_traza")),
+            "pares_interp": sum(1 for v in pares.values() if v not in ("campo", "traza", "gps_traza")),
             "polilineas": self._polilineas.resumen() if self._polilineas is not None else {},
             "sitios": self._sitios.resumen() if self._sitios is not None else {},
             "detalle": detalle,

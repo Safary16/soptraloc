@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -97,7 +98,18 @@ class MicroParadas:
         # La version es un contrato: el default-ON solo acepta >= 2 (ver `cargar_desde_entorno`).
         self.version = int(datos.get("version") or 1)
         self.fuente_datos = str(datos.get("fuente") or "")
-        self.fraccion_max = float(datos.get("fraccion_parado_p95") or FRACCION_PARADA_MAX)
+        # p95 ausente o no positivo: 0.0 = pool construido sin tiempo de parada (defecto del generador,
+        # diag_quietud 22-12 §3.3). El `or` lo tapaba en silencio; ahora queda explicito y avisado. Se usa
+        # el tope de presentacion FRACCION_PARADA_MAX: NO se eliminan las micro-paradas (corregir el pool
+        # sigue pendiente, ver cambios_r17_F6_quietud.md).
+        _p95 = datos.get("fraccion_parado_p95")
+        if _p95 is None or float(_p95) <= 0.0:
+            if _p95 is not None:
+                print(f"AVISO MICRO_PARADAS fraccion_parado_p95={_p95} no valido en {fuente}: "
+                      f"uso FRACCION_PARADA_MAX={FRACCION_PARADA_MAX} (pool a regenerar)", file=sys.stderr)
+            self.fraccion_max = FRACCION_PARADA_MAX
+        else:
+            self.fraccion_max = float(_p95)
         self._validar()
 
     def fuente_de_datos(self) -> str:
@@ -159,29 +171,47 @@ class MicroParadas:
         return self.cuentas[min(mejores, key=lambda k: abs(self.ventanas[k] - duracion_min))]
 
     def perfil(self, rng: KeyedRNG, clave: Tuple, duracion_min: float,
-               metros: float) -> Tuple[Tuple[float, float], ...]:
+               metros: float, *,
+               banda_tf: Optional[dict] = None,
+               banda_min_min: float = 1.0) -> Tuple[Tuple[float, float], ...]:
         """Intervalos `[inicio, fin)` en minutos **relativos al inicio del tramo**.
 
-        Vacio si el tramo es demasiado corto o no cabe. La suma de paradas nunca supera
+        Vacio si el tramo es demasiado corto o no cabe. La suma de paradas de la pool-B nunca supera
         `FRACCION_PARADA_MAX` de la duracion: si la muestra pide mas, se sueltan paradas desde el
         final (se conserva la estructura del principio del tramo).
+
+        BANDA 1-30' (banda_tf distinto de None, r22 decision #49): las rachas de la banda se
+        materializan AQUI como paradas visibles (mismo instrumento que el costo de pieza 6 en
+        timemodel.banda_tramite; ver `banda_rachas`); los micros >= banda_min_min salen de la pool-B
+        (pasa a la banda, misma exclusion de la pieza 4 con banda ON). El tope de presentacion
+        (`fraccion_max` segun p95 del pool-B) se aplica SOLO a la pool-B: la banda es otra clase
+        medida (sus propias duraciones/tasa del artefacto, decision #5: distribuciones medidas,
+        nunca constantes nuevas). Guarda fisica final: las pausas de la posicion nunca pasan del
+        95 % de D (si cae mas, se sueltan desde el final).
         """
         km = float(metros) / 1000.0
         if duracion_min <= 0.0 or km < KM_MINIMO:
             return ()
         n = max(0, min(self._pierna_gemela(duracion_min), N_MAX,
                        int(duracion_min / self.duraciones[0])))
-        if n == 0:
-            return ()
         tope = self.fraccion_max * float(duracion_min)
         durs: List[float] = []
         acum = 0.0
         for i in range(n):
             d = self.duraciones[int(rng.u(*clave, "dm", i) * len(self.duraciones))]
+            if banda_tf is not None and d >= banda_min_min:
+                continue  # anti-doble-computo pieza 4(banda ON): >= min_min pasa a la banda (pieza 6)
             if acum + d > tope:
                 break
             durs.append(d)
             acum += d
+        durs_b = list(banda_rachas(rng, clave, float(duracion_min), banda_tf)) if banda_tf else []
+        durs.extend(durs_b)
+        acum += sum(durs_b)
+        tope_final = 0.95 * float(duracion_min)
+        while durs and acum > tope_final:
+            quitado = durs.pop()
+            acum -= quitado
         if not durs:
             return ()
         # huecos de conduccion entre paradas: el tiempo que NO es parada se reparte con ruido real
@@ -214,6 +244,34 @@ class MicroParadas:
             return ()
         return tuple(self.duraciones[int(rng.u(*clave, "dm", i) * len(self.duraciones))]
                      for i in range(n))
+
+
+def banda_rachas(rng: KeyedRNG, clave: Tuple, min_base: float,
+                 tf: Optional[dict]) -> Tuple[float, ...]:
+    """Duraciones (min) de las rachas de la banda 1-30' de UN tramo: **un solo instrumento**.
+
+    Mismo Poisson(`tasa_rachas_por_hora_movimiento` x min_base/60) y mismo pool `duraciones_min`
+    que consume `timemodel.ParadasModel.banda_tramite` (el costo de la pieza 6). Esta funcion las
+    pide para que la CAPA DE POSICION (radar, via `perfil`) materialice sus paradas visibles: con
+    la misma distribucion (claveada aparte por capa, mismo trato que la pieza 4/5). Anti-doble-
+    computo: los MINUTOS se suman una sola vez en el tiempo (timemodel) y la posición solo LOS
+    CONGELA dentro de D (decision #49 r22: la banda existia solo como tiempo y no la veia la cinta).
+    Sin regimen largo. En modo det se devuelve vacio: la capa de costo usa la esperanza directa.
+    """
+    if not tf or min_base <= 0.0:
+        return ()
+    pool = [float(x) for x in tf["duraciones_min"]]
+    if not pool:
+        return ()
+    lam = float(tf["tasa_rachas_por_hora_movimiento"]) * float(min_base) / 60.0
+    u = rng.u(*clave, "bn")
+    p = math.exp(-lam)
+    acum, n = p, 0
+    while u > acum and n < 500:          # inversa de Poisson, cota dura
+        n += 1
+        p *= lam / n
+        acum += p
+    return tuple(pool[min(int(rng.u(*clave, "bd", i) * len(pool)), len(pool) - 1)] for i in range(n))
 
 
 def avance_movimiento(tau: float, perfil: Tuple[Tuple[float, float], ...]) -> Tuple[float, bool]:

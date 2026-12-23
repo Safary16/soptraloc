@@ -115,8 +115,11 @@ def generar_mundo(
             d = rng.weighted_choice(term, term_w, "D", clave)
             return "expo", p, d, HUB
         p = rng.weighted_choice(term, term_w, "P", clave)
-        r = p if rng.u("rp", clave) < cfg.prob_retorno_mismo_deposito else rng.weighted_choice(term, term_w, "R", clave)
-        return "imp", p, topo.cd_servicio, r
+        # F5 (diag 22-12): la flota real vuelve a la BASE tras cada destino (medido: 84 % de los
+        # retornos cierran en la base; retorno x->HUB sin geometria observada). Antes el retorno era
+        # un terminal (`prob_retorno_mismo_deposito`), y el motor parte la pierna siguiente desde
+        # `c.loc` = ese retorno -> tramos terminal->terminal que la flota no hace.
+        return "imp", p, topo.cd_servicio, HUB
 
     def _ancho(tipo: str, clave: str) -> float:
         tabla = cfg.ancho_ventana_expo if tipo == "expo" else cfg.ancho_ventana_imp
@@ -202,7 +205,7 @@ def generar_mundo(
                 continue
             ventana, libre = _construir(loc, p, d, r, ready, tipo, clave)
             cursor = libre + _gap(clave)
-            loc = r
+            loc = HUB   # F5: encadenar via base (antes `loc = r`: terminal->terminal)
             construidos[j] = (
                 ServicioSpec("", reales[j].contenedor, tipo, p, d, r, _creado(ready, clave), ready, ventana),
                 cam_de_par.get(par),

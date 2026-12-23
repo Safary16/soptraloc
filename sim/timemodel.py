@@ -84,7 +84,7 @@ class ParadasModel:
     """
 
     def __init__(self, rng, parametros: dict, *, deterministic: bool = False,
-                 perfil_micro=None) -> None:
+                 perfil_micro=None, banda=None) -> None:
         self.rng = rng
         self.det = bool(deterministic)
         self.p = parametros
@@ -98,6 +98,17 @@ class ParadasModel:
         # APARTE en todo scoring, y resumen() ES el scoring hook.
         self._conteo_estratos: Dict[str, float] = {}
         self._n_paradas = 0
+        self._min_base_pausas = 0.0
+        self._min_base_banda = 0.0
+        self._lam_banda = 0.0
+        # Pieza 6 (banda 1-30 min OBSERVADA, SOPTRALOC_BANDA_PARADAS=on). None = OFF: sin filtro en la
+        # pieza 4 y sin claves nuevas en resumen(), o sea, el camino OFF queda como estaba.
+        self.banda = banda
+        self._n_excl_banda = 0
+        self._n_fuera_banda = 0
+        self._n_paradas_banda = 0
+        if banda is not None:
+            self._conteo["banda_1_30_tramite"] = 0.0
 
     # --------------------------------------------------------------- util de muestreo
     def _draw2(self, pool: List[float], etiq: List[str], key: Tuple,
@@ -170,12 +181,30 @@ class ParadasModel:
     # ------------------------------------------------------------------------- piezas 4 y 5
     def pausas_tramite(self, min_base: float, clave: Tuple) -> Tuple[float, dict]:
         """Piezas 4+5: minutos de paradas EN TRÁMITE dentro de una pierna (extra al base)."""
+        self._min_base_pausas += float(min_base)
         if self.perfil_micro is None or min_base <= 0.0:
             return 0.0, {"pieza4_min": 0.0, "pieza5_min": 0.0, "n": 0, "unidades": "min"}
         durs = [float(d) for d in self.perfil_micro.costos_pausas(self.rng, clave, float(min_base))]
+        fuera_banda: List[float] = []
+        if self.banda is not None:
+            # anti-doble-computo: micro-paradas EN la banda [min_min, max_min] pasan a la pieza 6.
+            # BORDE (fix Flaco 22-12): una micro d > max_min NO es banda (1-30 min) y no puede
+            # perderse en el filtro: cae en la pieza 5 (espera larga) conservando SU duracion
+            # medida (cola larga sin truncar — directiva 07:16). Antes entraba al descarte junto
+            # con la banda y sus minutos desaparecian del mundo (n=0 hoy en la pool 0.272, pero
+            # la frontera es frágil a cualquier pool regenerado). Se cuenta aparte en resumen().
+            umbral = float(self.banda["banda"]["min_min"])
+            tope = float(self.banda["banda"].get("max_min", 30.0))
+            self._n_excl_banda += sum(1 for d in durs if umbral <= d <= tope)
+            fuera_banda = [d for d in durs if d > tope]
+            self._n_fuera_banda += len(fuera_banda)
+            durs = [d for d in durs if d < umbral]
         p5 = float(self.p["piezas"]["espera_larga_tramite"]["p_espera_larga_por_racha"])
         semillas = [float(x) for x in self.p["piezas"]["espera_larga_tramite"]["pool_semilla_min"]]
         p4 = p5t = 0.0
+        for d in fuera_banda:
+            p5t += d
+            self._anotar("espera_larga_tramite", "micro_fuera_banda", d)
         for i, d in enumerate(durs):
             es_larga = (self.rng.u(*clave, "p5", i) < p5) if not self.det else False
             if es_larga:
@@ -187,8 +216,53 @@ class ParadasModel:
                 self._anotar("micro_densa_tramite", "perfil", d)
         self._conteo["micro_densa_tramite"] += p4
         self._conteo["espera_larga_tramite"] += p5t
-        self._n_paradas += len(durs)
+        self._n_paradas += len(durs) + len(fuera_banda)
         return p4 + p5t, {"pieza4_min": p4, "pieza5_min": p5t, "n": len(durs), "unidades": "min"}
+
+    def banda_tramite(self, min_base: float, clave: Tuple) -> Tuple[float, dict]:
+        """Pieza 6 (banda 1-30 min, observada): paradas cortas en tramo fuera de predio.
+
+        Poisson(tasa_por_hora_movimiento x min_base/60) paradas, duraciones tomadas del pool medido en
+        el artefacto. Esperanza = r_banda_por_min_movimiento x min_base, o sea la razon medida
+        (minutos de banda / minutos de movimiento). Det: se usa la esperanza directa (sin regimen largo).
+        R22 (decision #49): las rachas de aca son las MISMAS que materializa el radar en POSICION via
+        `micro_paradas.banda_rachas` (un solo instrumento) — aca solo se cuentan MINUTOS (uno). Log de
+        auditoria `min_base_total vs min_base_banda` + lam esperada en `_resumen_banda()` (#49 item 1).
+        """
+        self._min_base_banda += float(min_base)
+        if self.banda is None or min_base <= 0.0:
+            return 0.0, {"n": 0, "unidades": "min"}
+        tf = self.banda["tramo_fuera_predio"]
+        if self.det:
+            m = float(tf["r_banda_por_min_movimiento"]) * float(min_base)
+            self._anotar("banda_1_30_tramite", "esperanza_det", m)
+            self._conteo["banda_1_30_tramite"] += m
+            return m, {"n": 0, "unidades": "min"}
+        from .micro_paradas import banda_rachas
+        durs = banda_rachas(self.rng, clave, float(min_base), tf)
+        lam = float(tf["tasa_rachas_por_hora_movimiento"]) * float(min_base) / 60.0
+        self._lam_banda += lam
+        total = 0.0
+        for d in durs:
+            total += d
+            self._anotar("banda_1_30_tramite", "observada", d)
+        self._conteo["banda_1_30_tramite"] += total
+        self._n_paradas += len(durs)
+        self._n_paradas_banda += len(durs)
+        return total, {"n": len(durs), "unidades": "min"}
+
+    def _resumen_banda(self) -> Dict[str, float]:
+        if self.banda is None:
+            return {}
+        return {"n_excluidas_pieza4_por_banda": float(self._n_excl_banda),
+                "n_fuera_banda_pieza5": float(self._n_fuera_banda),
+                "n_paradas_pieza6_banda": float(self._n_paradas_banda),
+                # AUDITORIA r22 (#49 item 1): cuadrar lambda*base — si min_base_banda !=
+                # min_base_pausas, alguien filtro la base a la pieza 6; la raiz del deficit 3x/5.9x
+                # de la r21 estaba justo ahi.
+                "min_base_total_pieza45": round(float(self._min_base_pausas), 3),
+                "min_base_banda_pieza6": round(float(self._min_base_banda), 3),
+                "banda_rachas_esperadas_lam": round(float(self._lam_banda), 3)}
 
     def resumen(self) -> Dict[str, float]:
         """QC obligatorio: minutos POR PIEZA y POR (pieza, estrato) = auditoría anti-doble-cómputo
@@ -203,7 +277,8 @@ class ParadasModel:
                     self._conteo_estratos.get("dwell_principal.porton_corta", 0.0), 2),
                 "n_paradas_tramite": float(self._n_paradas),
                 "unidades": 1.0,  # minutos salvo los conteos, que son unidades
-                "version_parametros": float(self.p.get("version", 0))}
+                "version_parametros": float(self.p.get("version", 0)),
+                **self._resumen_banda()}
 
 
 def cargar_paradas_modelo() -> dict:
@@ -244,6 +319,41 @@ def cargar_paradas_modelo() -> dict:
               f"archivo {path.name}, sha256_body {esperado[:16]}; se carga igual pero la corrida "
               "queda etiquetada fuera del contrato paradas_modelo_v1.", file=sys.stderr)
     datos["_fuente"] = Path(path).name   # solo basename: la ruta absoluta jamás va a meta (24 P3-2)
+    return datos
+
+
+def cargar_banda_1_30() -> dict:
+    """Calibracion de la pieza 6 (banda 1-30 min) desde el artefacto versionado. Solo se carga con
+    SOPTRALOC_BANDA_PARADAS=on. Ruta: SOPTRALOC_BANDA_PARADAS_JSON (explicita) o
+    banda_paradas_1_30_v1.json dentro de SOPTRALOC_CAMPO_DIR. sha256_body verificado ANTES de aceptar
+    (misma convencion que cargar_paradas_modelo). Sin fallback silencioso.
+    """
+    from . import anon_bridge
+    from .campo import ENV_CAMPO_DIR
+
+    ruta = (os.environ.get("SOPTRALOC_BANDA_PARADAS_JSON") or "").strip()
+    if ruta:
+        path = Path(ruta).expanduser().resolve()
+    else:
+        base = (os.environ.get(ENV_CAMPO_DIR) or "").strip()
+        if not base:
+            raise FileNotFoundError("banda 1-30 activa sin SOPTRALOC_BANDA_PARADAS_JSON ni "
+                                    f"{ENV_CAMPO_DIR}: no se degrada en silencio")
+        path = Path(base).expanduser().resolve() / "banda_paradas_1_30_v1.json"
+    if anon_bridge.dentro_del_repo(path):
+        raise RuntimeError(f"banda 1-30: el artefacto no puede estar dentro del repo: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"banda 1-30 activa y no existe el artefacto: {path}")
+    datos = json.loads(path.read_text(encoding="utf-8"))
+    esperado = datos.pop("sha256_body", "")
+    calculado = hashlib.sha256(
+        json.dumps(datos, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    datos["sha256_body"] = esperado
+    if esperado != calculado:
+        raise RuntimeError(f"banda 1-30: sha256_body {esperado[:16]} != recalculado {calculado[:16]}")
+    if datos.get("esquema") != "soptraloc.banda_paradas_1_30/v1":
+        raise RuntimeError(f"banda 1-30: esquema inesperado {datos.get('esquema')!r}")
+    datos["_fuente"] = path.name
     return datos
 
 
@@ -345,7 +455,11 @@ class TruthModel:
                                "de pausa no corren en ningún lado")
         self._recons = {"n": 0, "suma_base": 0.0, "suma_pausas": 0.0}
         # (después de la matriz: el artefacto solo se toca en una combinación sana)
-        self.paradas = (ParadasModel(rng, cargar_paradas_modelo(), deterministic=self.det)
+        banda_on = os.environ.get("SOPTRALOC_BANDA_PARADAS", "") == "on"
+        if banda_on and not cfg.paradas_model:
+            raise RuntimeError("SOPTRALOC_BANDA_PARADAS=on exige paradas ON: la pieza 6 vive dentro de ParadasModel")
+        self.paradas = (ParadasModel(rng, cargar_paradas_modelo(), deterministic=self.det,
+                                     banda=cargar_banda_1_30() if banda_on else None)
                         if cfg.paradas_model else None)
         self.campo = None
         if cfg.truth == "campo":
@@ -471,6 +585,10 @@ class TruthModel:
         extra = 0.0
         if self.paradas is not None and a != b and base > 0.0:
             extra, det = self.paradas.pausas_tramite(base, key + ("pa45",))
+            if self.paradas.banda is not None:
+                eb, det6 = self.paradas.banda_tramite(base, key + ("pa6",))
+                extra += eb
+                det = {**det, "pieza6_min": eb, "n6": det6["n"]}
             self._paradas_detalle.append(det)
         self._recons["n"] += 1
         self._recons["suma_base"] += base

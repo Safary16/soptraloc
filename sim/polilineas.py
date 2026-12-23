@@ -117,6 +117,23 @@ class Polilineas:
         self.uso_por_tramo[k] = self.uso_por_tramo.get(k, 0) + 1
         return _remuestrear(pts, fracciones)
 
+    def camino(self, origen: str, destino: str) -> Optional[List[Tuple[float, float]]]:
+        """La polilínea OBSERVADA completa del tramo, o `None` si no hay dato (r20, P2).
+
+        El observador la consume entera — km medidos por haversine sobre la traza — en vez de
+        remuestrarse sobre la espina de celdas de route_cells (que medía otra cosa). Mismo
+        criterio de la clase: no inventar, contar el uso. `None` = el tramo nunca se recorrió
+        lo suficiente; el radar sigue con el resto de su cadena SIN relleno.
+        """
+        k = self.clave(origen, destino)
+        pts = self.tramos.get(k)
+        if not pts:
+            self.golpes_malla += 1
+            return None
+        self.golpes_obs += 1
+        self.uso_por_tramo[k] = self.uso_por_tramo.get(k, 0) + 1
+        return list(pts)
+
     def resumen(self) -> Dict[str, object]:
         tot = self.golpes_obs + self.golpes_malla
         return {
