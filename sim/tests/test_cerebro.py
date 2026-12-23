@@ -58,7 +58,7 @@ def test_puntaje_es_la_red_sin_ramas_ni_comparaciones():
 
 def test_codificacion_del_candidato_es_aritmetica():
     prohibidos = (ast.If, ast.IfExp, ast.For, ast.While, ast.Match)
-    for func in (cp._estaticas, cp._recorte, cp._globales, cp._exceso_esperado, cp._perdida):
+    for func in (cp._estaticas, cp._recorte, cp._globales, cp._exceso_esperado, cp._perdida, cp._perdidas):
         hallados = [type(n).__name__ for n in ast.walk(_arbol(func)) if isinstance(n, prohibidos)]
         assert not hallados, f"{func.__name__} ramifica sobre el estado: {hallados}"
 
@@ -403,6 +403,116 @@ def test_entradas_de_perdida_cuadran_con_recalculo_directo(datos_sinteticos, pre
                     con_perdida += (perd[k.pos] > 0.01) or (abs(d) > 0.01)
     assert revisados > 20, "pocos candidatos revisados: el test no prueba nada"
     assert con_perdida > 0, "ningun candidato con perdida esperada: el test no ejercita la regla del CD"
+
+
+def _valor_cola(tent, cid, cola):
+    """Valor esperado de la mision de una cola, recalculado desde cero: sum p_ok - sum perdida."""
+    proy = cp._proyectar_desde(tent.estado, tent.cam[cid], tent.libre[cid], cola)
+    return sum(p.p_ok for p in proy) - sum(cp._perdidas(proy, cola, tent.umbral))
+
+
+def test_repivot_el_prior_puntua_el_cambio_de_valor_esperado_del_sistema(datos_sinteticos, pred, monkeypatch):
+    """H1 (review v2): con el prior, puntaje(mover) - puntaje(quedarse) == cambio del valor esperado de la
+    mision en las DOS colas tocadas, recalculado desde cero. Cubre el signo de `ganancia_origen_perdida`
+    y las bases de la cola tentativa a lo largo de una llamada con varios movimientos."""
+    tents = []
+
+    class _TentEspia(cp._Tentativo):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            tents.append(self)
+
+    th = cp.prior()
+    acotadas = {"d_cola": (-3.0, 1.0), "ganancia_origen": (-1.0, 3.0), "d_cola_perdida": (-1.0, 3.0),
+                "ganancia_origen_perdida": (-1.0, 3.0)}
+    stats = {"pares": 0, "con_alivio": 0, "recortados": 0}
+    matriz_orig = cp._matriz
+
+    def _matriz_espia(grupos, orden, presion):
+        X, refs = matriz_orig(grupos, orden, presion)
+        tent = tents[-1]
+        q = cp.puntuar(X, th)
+        for sid in grupos:
+            idx = [i for i, k in enumerate(refs) if k.servicio.id == sid]
+            quedarse = [i for i in idx if refs[i].estaticas[cp._I["es_actual"]] == 1.0]
+            if not quedarse:
+                continue  # assign: no hay opcion "quedarse"
+            i0 = quedarse[0]
+            cur = refs[i0].camion.id
+            cola_cur = tent.cola[cur]
+            sin_s = [x for x in cola_cur if x.id != sid]
+            for i in idx:
+                k = refs[i]
+                if i == i0:
+                    continue
+                if any(k.estaticas[cp._I[n]] in lim for n, lim in acotadas.items()):
+                    stats["recortados"] += 1
+                    continue
+                d = k.camion.id
+                cola_d = tent.cola[d]
+                con_s = cola_d[: k.pos] + [k.servicio] + cola_d[k.pos :]
+                antes = _valor_cola(tent, cur, cola_cur) + _valor_cola(tent, d, cola_d)
+                despues = _valor_cola(tent, cur, sin_s) + _valor_cola(tent, d, con_s)
+                assert q[i] - q[i0] == pytest.approx(despues - antes, abs=1e-9)
+                stats["pares"] += 1
+                stats["con_alivio"] += abs(k.estaticas[cp._I["ganancia_origen_perdida"]]) > 1e-3
+        return X, refs
+
+    monkeypatch.setattr(cp, "_Tentativo", _TentEspia)
+    monkeypatch.setattr(cp, "_matriz", _matriz_espia)
+    for k, estrato in enumerate(("extremo", "cisne_negro", "extremo", "cisne_negro")):
+        correr(datos_sinteticos, cp.CerebroPrior(), estrato, 7970 + k, predictor=pred)
+    assert stats["pares"] > 20, f"pocos movimientos verificados: {stats}"
+    assert stats["con_alivio"] > 0, f"ningun movimiento con alivio de perdida en la cola origen: {stats}"
+
+
+def test_bases_de_la_cola_tentativa_se_refrescan_tras_poner_y_sacar(datos_sinteticos, pred):
+    """H1b (review v2): tras poner/sacar (con arranque inmediato), base y base_perdida == recalculo."""
+    capt = []
+
+    class _Captura(GreedyBaselinePolicy):
+        def assign(self, estado):
+            if estado.pendientes() and estado.disponibles():
+                capt.append(estado)
+            return super().assign(estado)
+
+    for k, estrato in enumerate(("moderado", "extremo", "cisne_negro")):
+        correr(datos_sinteticos, _Captura(), estrato, 7980 + k, predictor=pred)
+
+    def _cuadra(tent, cid):
+        proy = cp._proyectar_desde(tent.estado, tent.cam[cid], tent.libre[cid], tent.cola[cid])
+        assert tent.base[cid] == pytest.approx(sum(p.p_ok for p in proy))
+        assert tent.base_perdida[cid] == pytest.approx(sum(cp._perdidas(proy, tent.cola[cid], tent.umbral)))
+
+    revisados, arranques, movidas = 0, 0, 0
+    for e in capt:
+        if revisados > 60 and arranques > 3:
+            break
+        disp = sorted(e.disponibles(), key=lambda c: c.id)
+        tent = cp._Tentativo(e, disp)
+        # primero camion libre + servicio listo (dispara el arranque inmediato), despues cualquiera
+        libres = [c for c in disp if c.servicio_actual is None]
+        listos = [s for s in e.pendientes() if s.ready_t <= e.ahora + 1e-9]
+        pares, usados = [], set()
+        for s, c in list(zip(listos, libres)) + list(zip(e.pendientes(), disp)):
+            if s.id in usados or c.id in usados:
+                continue
+            usados.update((s.id, c.id))
+            pares.append((s, c))
+        for s, c in pares[:5]:
+            antes, n_arr = tent.base_perdida[c.id], len(tent.arrancados)
+            tent.poner(c.id, s, 0)
+            arranques += len(tent.arrancados) - n_arr
+            movidas += abs(tent.base_perdida[c.id] - antes) > 1e-6
+            _cuadra(tent, c.id)
+            revisados += 1
+            if tent.cola[c.id]:
+                tent.sacar(c.id, tent.cola[c.id][-1].id)
+                _cuadra(tent, c.id)
+                revisados += 1
+    assert revisados > 10, "pocas colas revisadas: el test no prueba nada"
+    assert arranques > 0, "ningun arranque inmediato: no ejercita _arrancar"
+    assert movidas > 0, "base_perdida nunca cambio: el test no distingue una base vieja"
 
 
 def test_sin_flag_demo_revienta(monkeypatch):
