@@ -2,9 +2,9 @@
 
 Por que ES y no gradiente de politica: la consecuencia de una decision aparece horas despues (lo
 midio el oraculo del 22-12: ninguna accion se distingue del no-op antes de 125 min), asi que no hay
-senal intermedia que propagar. ES optimiza directo la recompensa del DIA (`aptitud_dia`: desde v2 la
-regla de Seba, en ventana menos la perdida por atraso con 1 h tarde = rechazado), no necesita
-derivadas ni torch (solo numpy) y paraleliza por dias.
+senal intermedia que propagar. ES optimiza directo la recompensa del DIA (`aptitud_dia`: desde v2.1 la
+regla de Seba anclada en la HORA PROGRAMADA: a la hora menos la perdida por atraso desde la cita, con
+1 h tarde = rechazado), no necesita derivadas ni torch (solo numpy) y paraleliza por dias.
 
 Cada generacion:
 * K dias NUEVOS (semillas que no se repiten entre generaciones), estratificados 40/30/20/10 como el
@@ -74,22 +74,30 @@ def _jugar(tarea: Tuple[str, Optional[np.ndarray], Tuple[int, str, int]]) -> Tup
         "n_rechazados": float(m["n_rechazados"]),
         "n_perdidos": float(m["n_perdidos"]),
         "perdida_atraso_eq": float(m["perdida_atraso_eq"]),
+        "n_en_hora": float(m["n_en_hora"]),
+        "n_rechazados_cita": float(m["n_rechazados_cita"]),
+        "n_perdidos_cita": float(m["n_perdidos_cita"]),
+        "perdida_cita_eq": float(m["perdida_cita_eq"]),
     }
 
 
-RECOMPENSAS = ("rechazo", "ventana")
+RECOMPENSAS = ("cita", "rechazo", "ventana")
 
 
-def aptitud_dia(m: Dict[str, float], lambda_atraso: float = 0.0, recompensa: str = "rechazo") -> float:
+def aptitud_dia(m: Dict[str, float], lambda_atraso: float = 0.0, recompensa: str = "cita") -> float:
     """Recompensa de UN dia.
 
-    * `rechazo` (VIGENTE desde v2; Seba 23-12: "1 hora atrasado es servicio rechazado"): servicios en
-      ventana original MENOS la perdida por atraso en servicios-equivalentes (`perdida_atraso_eq` del
-      motor): cada llegada resta min(atraso / umbral, 1) con umbral = 60 min (1 h tarde = rechazado =
-      un servicio perdido) y cada servicio no entregado resta 1.
+    * `cita` (VIGENTE desde v2.1; Seba 23-12: "1 hora atrasado es servicio rechazado" y 09:39 "desde la
+      hora de programacion"): servicios que llegan a su HORA PROGRAMADA (cita) MENOS la perdida por
+      atraso desde la cita en servicios-equivalentes (`perdida_cita_eq` del motor): cada llegada resta
+      min(atraso / umbral, 1) con umbral = 60 min (1 h tarde = rechazado = un servicio perdido) y cada
+      servicio no entregado resta 1.
+    * `rechazo` (v2): lo mismo pero medido desde el CIERRE de la ventana simulada (supuesto).
     * `ventana` (mision v1, binaria; corridas v1, v1.2 y r01): servicios en ventana original. Con
       `lambda_atraso>0` (experimento r01) resta `lambda` por cada HORA de atraso total del dia.
     """
+    if recompensa == "cita":
+        return m["n_en_hora"] - m["perdida_cita_eq"]
     if recompensa == "rechazo":
         return m["n_en_ventana"] - m["perdida_atraso_eq"]
     if recompensa != "ventana":
@@ -152,8 +160,8 @@ def _fuera_del_repo(ruta: Path) -> Path:
 # Bucle
 # ---------------------------------------------------------------------------------------
 def entrenar(a: argparse.Namespace) -> int:
-    if a.recompensa == "rechazo" and a.lambda_atraso:
-        raise SystemExit("--lambda-atraso es del experimento r01 (--recompensa ventana); con 'rechazo' no aplica")
+    if a.recompensa != "ventana" and a.lambda_atraso:
+        raise SystemExit("--lambda-atraso es del experimento r01 (--recompensa ventana); con 'cita'/'rechazo' no aplica")
     out = _fuera_del_repo(Path(a.out))
     out.mkdir(parents=True, exist_ok=True)
     os.chmod(out, 0o700)
@@ -306,8 +314,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--reanudar", action="store_true")
     ap.add_argument("--solo-lineal", action="store_true",
                     help="explorar solo el salto lineal + sesgo (la capa oculta queda fija)")
-    ap.add_argument("--recompensa", choices=RECOMPENSAS, default="rechazo",
-                    help="rechazo (vigente, Seba 23-12: 1 h tarde = rechazado) | ventana (mision v1 binaria)")
+    ap.add_argument("--recompensa", choices=RECOMPENSAS, default="cita",
+                    help="cita (vigente: a la hora programada - perdida por atraso desde la cita, 1 h = rechazado) | "
+                         "rechazo (v2: desde el cierre de la ventana simulada) | ventana (mision v1 binaria)")
     ap.add_argument("--lambda-atraso", type=float, default=0.0,
                     help="EXPERIMENTO r01 (solo con --recompensa ventana): resta lambda por hora de atraso total del dia")
     a = ap.parse_args(argv)
