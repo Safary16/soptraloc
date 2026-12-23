@@ -24,6 +24,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+
+# MÓDULO DEMOSTRACIÓN (decisión #58 / PR #115): el entreno interno es instrumento del módulo y se
+# auto-abre el feature-flag antes de construir Políticas (los workers de forkserver corren ESTE
+# archivo como __main__, así heredan el flag). Para invocantes externos el flag es indispensable y
+# no se auto-abre jamás (ver politica.ENV_DEMO).
+os.environ.setdefault("SOPTRALOC_CEREBRO_DEMO", "on")
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor

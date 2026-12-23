@@ -52,6 +52,15 @@ from sim.planning import Proy, _leg, cola_de, estado_libre, p_ok
 from . import VERSION
 
 ENV_PESOS = "SOPTRALOC_CEREBRO_PESOS"
+# SELLO DEL MÓDULO: DEMOSTRACIÓN (decisión #58, PR #115 — condiciones de Safari 23-12): feature-flag
+# de salida única + cero despacho operativo (nadie lo enchufa al despacho real: solo
+# `sim.eval_runner --policy cerebro.politica:CerebroPolicy` lo construye desde fuera) + sello
+# DEMOSTRACIÓN. Sin  `SOPTRALOC_CEREBRO_DEMO=on` manual, esta política NO ARRANCA jamas: la
+# instancia que no traiga el flag explícito muere en el constructor. `cerebro.entrenar` se auto-abre
+# el flag: es instrumento interno del módulo DEMOSTRACIÓN. Si Seba veta (parte 08:45), el merge del
+# PR #115 se revierte limpio (`git revert -m 1 <merge>`): feat/cerebro-v1 queda intacta.
+SELLO_MODULO = "DEMOSTRACION"
+ENV_DEMO = "SOPTRALOC_CEREBRO_DEMO"
 ESQUEMA_PESOS = "soptraloc.cerebro/v1"
 
 #: Entradas de la red, en orden. Las 18 primeras describen al candidato (servicio, camion, posicion)
@@ -390,6 +399,12 @@ class CerebroPolicy:
 
     def __init__(self, theta: Optional[np.ndarray] = None, ruta: Optional[str] = None,
                  registrar: bool = False, max_registro: int = 2000) -> None:
+        if os.environ.get(ENV_DEMO, "") != "on":
+            raise RuntimeError(
+                f"MÓDULO DEMOSTRACIÓN (sello '{SELLO_MODULO}', decisión #58 / PR #115): la política "
+                f"aprendida requiere el feature-flag explícito {ENV_DEMO}=on. Cero despacho operativo: "
+                "sin ese flag ningún invocante la pasa; el despacho real jamás la usa. Reversible: "
+                "revertir el merge del PR #115 si Seba veta.")
         if theta is None:
             ruta = ruta or os.environ.get(ENV_PESOS)
             if not ruta:
