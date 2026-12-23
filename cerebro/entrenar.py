@@ -2,13 +2,14 @@
 
 Por que ES y no gradiente de politica: la consecuencia de una decision aparece horas despues (lo
 midio el oraculo del 22-12: ninguna accion se distingue del no-op antes de 125 min), asi que no hay
-senal intermedia que propagar. ES optimiza directo la recompensa del DIA (servicios en ventana
-original), no necesita derivadas ni torch (solo numpy) y paraleliza por dias.
+senal intermedia que propagar. ES optimiza directo la recompensa del DIA (`aptitud_dia`: desde v2 la
+regla de Seba, en ventana menos la perdida por atraso con 1 h tarde = rechazado), no necesita
+derivadas ni torch (solo numpy) y paraleliza por dias.
 
 Cada generacion:
 * K dias NUEVOS (semillas que no se repiten entre generaciones), estratificados 40/30/20/10 como el
   evaluador. Todos los miembros juegan los MISMOS K dias (numeros aleatorios comunes).
-* P pares antiteticos theta +- sigma*eps. Aptitud = suma de `n_en_ventana` en los K dias. Rangos
+* P pares antiteticos theta +- sigma*eps. Aptitud = suma de `aptitud_dia` en los K dias. Rangos
   centrados -> gradiente -> Adam. Regularizacion L2 hacia el punto de partida (`--decaimiento`).
 * El centro y el greedy juegan los mismos dias: curva de entrenamiento pareada contra el greedy.
 * Cada `--val-cada` generaciones: el centro juega `--dias-val` dias FIJOS de validacion (los mismos
@@ -69,15 +70,30 @@ def _jugar(tarea: Tuple[str, Optional[np.ndarray], Tuple[int, str, int]]) -> Tup
         "atraso_medio_min": float(m.get("atraso_medio_min") or 0.0),
         "n_pivotes": float(m.get("n_pivotes") or 0.0),
         "n_asig_manual": float(m.get("n_asig_manual") or 0.0),
+        "n_no_entregados": float(m.get("n_no_entregados") or 0.0),
+        "n_rechazados": float(m["n_rechazados"]),
+        "n_perdidos": float(m["n_perdidos"]),
+        "perdida_atraso_eq": float(m["perdida_atraso_eq"]),
     }
 
 
-def aptitud_dia(m: Dict[str, float], lambda_atraso: float = 0.0) -> float:
-    """Recompensa de UN dia. Con `lambda_atraso=0` es la mision pura: servicios en ventana original.
+RECOMPENSAS = ("rechazo", "ventana")
 
-    Con `lambda_atraso>0` (EXPERIMENTO, no es la recompensa vigente) resta `lambda` por cada HORA de
-    atraso total del dia (suma de `max(0, llegada - fin de ventana original)` sobre las llegadas).
+
+def aptitud_dia(m: Dict[str, float], lambda_atraso: float = 0.0, recompensa: str = "rechazo") -> float:
+    """Recompensa de UN dia.
+
+    * `rechazo` (VIGENTE desde v2; Seba 23-12: "1 hora atrasado es servicio rechazado"): servicios en
+      ventana original MENOS la perdida por atraso en servicios-equivalentes (`perdida_atraso_eq` del
+      motor): cada llegada resta min(atraso / umbral, 1) con umbral = 60 min (1 h tarde = rechazado =
+      un servicio perdido) y cada servicio no entregado resta 1.
+    * `ventana` (mision v1, binaria; corridas v1, v1.2 y r01): servicios en ventana original. Con
+      `lambda_atraso>0` (experimento r01) resta `lambda` por cada HORA de atraso total del dia.
     """
+    if recompensa == "rechazo":
+        return m["n_en_ventana"] - m["perdida_atraso_eq"]
+    if recompensa != "ventana":
+        raise ValueError(f"recompensa desconocida: {recompensa!r} (opciones: {RECOMPENSAS})")
     horas_atraso = m["atraso_medio_min"] * m["n_llegadas"] / 60.0
     return m["n_en_ventana"] - lambda_atraso * horas_atraso
 
@@ -136,6 +152,8 @@ def _fuera_del_repo(ruta: Path) -> Path:
 # Bucle
 # ---------------------------------------------------------------------------------------
 def entrenar(a: argparse.Namespace) -> int:
+    if a.recompensa == "rechazo" and a.lambda_atraso:
+        raise SystemExit("--lambda-atraso es del experimento r01 (--recompensa ventana); con 'rechazo' no aplica")
     out = _fuera_del_repo(Path(a.out))
     out.mkdir(parents=True, exist_ok=True)
     os.chmod(out, 0o700)
@@ -177,6 +195,8 @@ def entrenar(a: argparse.Namespace) -> int:
         "theta0_sha16": huella(theta0), "inicio": a.inicio or "prior()",
         "dims_exploradas": int(mascara.sum()),
         "lambda_atraso": a.lambda_atraso,
+        "recompensa": a.recompensa,
+        "umbral_rechazo_min": cfg.umbral_rechazo_min,
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     os.chmod(out / "meta.json", 0o600)
@@ -192,8 +212,8 @@ def entrenar(a: argparse.Namespace) -> int:
 
         if val_greedy is None:
             r = jugar_lote([("greedy", None, it) for it in plan_val])
-            val_greedy = sum(aptitud_dia(m, a.lambda_atraso) for m in r["greedy"].values())
-            print(f"[cerebro] validacion: greedy = {val_greedy:.0f} en ventana en {a.dias_val} dias", flush=True)
+            val_greedy = sum(aptitud_dia(m, a.lambda_atraso, a.recompensa) for m in r["greedy"].values())
+            print(f"[cerebro] validacion: greedy = {val_greedy:.1f} de aptitud ({a.recompensa}) en {a.dias_val} dias", flush=True)
 
         for gen in range(gen0, a.generaciones):
             t0 = time.time()
@@ -210,7 +230,7 @@ def entrenar(a: argparse.Namespace) -> int:
             r = jugar_lote(tareas)
 
             def apt(et: str) -> float:
-                return float(sum(aptitud_dia(m, a.lambda_atraso) for m in r[et].values()))
+                return float(sum(aptitud_dia(m, a.lambda_atraso, a.recompensa) for m in r[et].values()))
 
             mas = np.array([apt(f"+{k}") for k in range(a.pares)])
             menos = np.array([apt(f"-{k}") for k in range(a.pares)])
@@ -232,12 +252,16 @@ def entrenar(a: argparse.Namespace) -> int:
                 "pivotes_greedy": float(sum(m["n_pivotes"] for m in r["greedy"].values())),
                 "manual_centro": float(sum(m["n_asig_manual"] for m in r["centro"].values())),
                 "manual_greedy": float(sum(m["n_asig_manual"] for m in r["greedy"].values())),
+                "en_ventana_centro": float(sum(m["n_en_ventana"] for m in r["centro"].values())),
+                "en_ventana_greedy": float(sum(m["n_en_ventana"] for m in r["greedy"].values())),
+                "perdidos_centro": float(sum(m["n_perdidos"] for m in r["centro"].values())),
+                "perdidos_greedy": float(sum(m["n_perdidos"] for m in r["greedy"].values())),
                 "norma_paso": float(np.linalg.norm(theta - theta0)),
             }
 
             if (gen + 1) % a.val_cada == 0 or gen + 1 == a.generaciones:
                 rv = jugar_lote([("val", theta, it) for it in plan_val])
-                val = float(sum(aptitud_dia(m, a.lambda_atraso) for m in rv["val"].values()))
+                val = float(sum(aptitud_dia(m, a.lambda_atraso, a.recompensa) for m in rv["val"].values()))
                 fila["val"] = val
                 fila["val_greedy"] = val_greedy
                 if mejor["val"] is None or val > mejor["val"]:
@@ -250,10 +274,12 @@ def entrenar(a: argparse.Namespace) -> int:
             os.chmod(out / "historia.jsonl", 0o600)
             _escribir_json(ruta_estado, {"gen": gen, "theta": theta.tolist(), "theta0": theta0.tolist(),
                                          "adam": adam.a_dict(), "mejor": mejor, "val_greedy": val_greedy})
-            print(f"[cerebro] gen {gen:3d} | centro {c:.0f} vs greedy {gr:.0f} (D {c - gr:+.0f}) | "
+            print(f"[cerebro] gen {gen:3d} | centro {c:.1f} vs greedy {gr:.1f} (D {c - gr:+.1f}) | "
+                  f"vent {fila['en_ventana_centro']:.0f}/{fila['en_ventana_greedy']:.0f} | "
+                  f"perd {fila['perdidos_centro']:.0f}/{fila['perdidos_greedy']:.0f} | "
                   f"pob {fila['pob_media']:.1f}/{fila['pob_max']:.0f} ({fila['aptitudes_distintas']} distintas) | piv {fila['pivotes_centro']:.0f}/{fila['pivotes_greedy']:.0f} | "
                   f"man {fila['manual_centro']:.0f}/{fila['manual_greedy']:.0f} | |dtheta| {fila['norma_paso']:.3f}"
-                  + (f" | VAL {fila['val']:.0f} vs greedy {val_greedy:.0f}" if "val" in fila else "")
+                  + (f" | VAL {fila['val']:.1f} vs greedy {val_greedy:.1f}" if "val" in fila else "")
                   + f" | {fila['seg']:.0f}s", flush=True)
     print(f"[cerebro] fin. mejor val {mejor}", flush=True)
     return 0
@@ -280,8 +306,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--reanudar", action="store_true")
     ap.add_argument("--solo-lineal", action="store_true",
                     help="explorar solo el salto lineal + sesgo (la capa oculta queda fija)")
+    ap.add_argument("--recompensa", choices=RECOMPENSAS, default="rechazo",
+                    help="rechazo (vigente, Seba 23-12: 1 h tarde = rechazado) | ventana (mision v1 binaria)")
     ap.add_argument("--lambda-atraso", type=float, default=0.0,
-                    help="EXPERIMENTO: resta lambda por hora de atraso total del dia (0 = mision pura, vigente)")
+                    help="EXPERIMENTO r01 (solo con --recompensa ventana): resta lambda por hora de atraso total del dia")
     a = ap.parse_args(argv)
     return entrenar(a)
 

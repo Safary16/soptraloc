@@ -704,6 +704,12 @@ class Engine:
         en_vent_ef = [s for s in llegadas if s.llegada_cd <= s.ventana[1] + _EPS]
         atrasos = [max(0.0, s.llegada_cd - s.ventana_original[1]) for s in llegadas]
         tarde = [a for a in atrasos if a > _EPS]
+        # Regla del CD (Seba 23-12): atraso >= umbral sobre la ventana original = servicio rechazado.
+        # `perdida_atraso_eq` = servicios-equivalentes perdidos por atraso: cada llegada resta
+        # min(atraso / umbral, 1) y cada servicio no entregado resta 1 (perdido igual que un rechazo).
+        u_rech = max(float(cfg.umbral_rechazo_min), 1e-9)
+        rechazados = [a for a in atrasos if a >= u_rech - _EPS]
+        n_no_ent = n - len(llegadas)
         expo = [s for s in main if s.tipo_mov == "expo"]
         expo_ok = [s for s in expo if s.llegada_cd is not None and s.llegada_cd <= s.ventana_original[1] + _EPS]
         pivoteados = [s for s in main if s.re_pivotes > 0] if cfg.modo_pivote == "active" else []
@@ -733,6 +739,9 @@ class Engine:
             "atraso_medio_min": _media(atrasos),
             "atraso_medio_tarde_min": _media(tarde),
             "atraso_max_min": max(atrasos) if atrasos else None,
+            "n_rechazados": len(rechazados),
+            "n_perdidos": len(rechazados) + n_no_ent,
+            "perdida_atraso_eq": sum(min(a, u_rech) for a in atrasos) / u_rech + n_no_ent,
             "expo_n": len(expo),
             "expo_en_ventana": len(expo_ok),
             "expo_pct_en_ventana": (len(expo_ok) / len(expo)) if expo else None,

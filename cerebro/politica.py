@@ -13,12 +13,15 @@ COMO DECIDE (sin reglas escritas por nadie)
    cerrarla, y la confianza que se reporta es la FINAL (honesta). Las colas tentativas emulan al
    motor, que arranca en el acto la cabeza lista de un camion libre (`_Tentativo`).
 2. Cada candidato se describe con el ESTADO observado y la CREENCIA del predictor calibrado que el
-   motor entrega a cualquier politica (ETA, sigma y P(en ventana) del `Estado`). Ver `ENTRADAS`.
+   motor entrega a cualquier politica (ETA, sigma y P(en ventana) del `Estado`), incluida la perdida
+   esperada por atraso bajo la regla del CD (1 h tarde = rechazado, `cfg.umbral_rechazo_min`). Ver
+   `ENTRADAS`.
 3. Una red chica (MLP `ENTRADAS` -> 16 tanh -> 1, con salto lineal) le pone un PUNTAJE a cada
    candidato y se elige el mayor. La funcion de puntaje no tiene ni una rama si-entonces (guarda AST
    en `sim/tests/test_cerebro.py`). Sus pesos salen de jugar dias completos en el simulador con la
-   UNICA recompensa de la mision: servicios que llegan al CD dentro de su ventana ORIGINAL
-   (`cerebro.entrenar`).
+   recompensa de la mision que fijo Seba (23-12): servicios que llegan al CD dentro de su ventana
+   ORIGINAL, menos la perdida por atraso (cada minuto tarde resta, y 1 h tarde = servicio rechazado =
+   un servicio perdido) (`cerebro.entrenar`).
 
 QUE NO HACE
 * No espera: si un servicio tiene camion aceptable, se asigna en la misma llamada (limite declarado de
@@ -61,10 +64,11 @@ ENV_PESOS = "SOPTRALOC_CEREBRO_PESOS"
 # PR #115 se revierte limpio (`git revert -m 1 <merge>`): feat/cerebro-v1 queda intacta.
 SELLO_MODULO = "DEMOSTRACION"
 ENV_DEMO = "SOPTRALOC_CEREBRO_DEMO"
-ESQUEMA_PESOS = "soptraloc.cerebro/v1"
+ESQUEMA_PESOS = "soptraloc.cerebro/v2"
 
-#: Entradas de la red, en orden. Las 18 primeras describen al candidato (servicio, camion, posicion)
+#: Entradas de la red, en orden. Las 21 primeras describen al candidato (servicio, camion, posicion)
 #: en el instante; las 5 ultimas lo ubican respecto de los demas candidatos del mismo instante.
+#: v2 (23-12): + `perdida`, `d_cola_perdida`, `ganancia_origen_perdida` (regla del CD de Seba).
 ENTRADAS: Tuple[str, ...] = (
     "p_ok",             # P(llegar en ventana) del servicio con este camion en esta posicion (creencia)
     "holgura_h",        # (fin de ventana - ETA al CD) en horas, recortada
@@ -84,6 +88,9 @@ ENTRADAS: Tuple[str, ...] = (
     "hora_sin",         # hora del dia (circular)
     "hora_cos",
     "libres",           # fraccion de la flota disponible que esta libre
+    "perdida",          # perdida esperada por atraso del servicio, en servicios (1 h tarde = rechazado = 1)
+    "d_cola_perdida",   # cambio en la perdida esperada por atraso del RESTO de la cola del camion
+    "ganancia_origen_perdida",  # repivot: baja esperada de la perdida por atraso en la cola que se deja
     "rango_p",          # 0 = este camion es el de mayor P(en ventana) para el servicio, 1 = el peor
     "brecha_mejor",     # P(en ventana) del mejor camion - la de este
     "unicidad_s",       # P(mejor) - P(segundo mejor): cuan irreemplazable es el mejor camion
@@ -91,7 +98,7 @@ ENTRADAS: Tuple[str, ...] = (
     "presion",          # servicios por hacer / camiones disponibles
 )
 N_ENTRADAS = len(ENTRADAS)
-N_ESTATICAS = 18
+N_ESTATICAS = 21
 N_OCULTA = 16
 _I = {nombre: k for k, nombre in enumerate(ENTRADAS)}
 
@@ -121,11 +128,15 @@ def puntuar(X: np.ndarray, theta: np.ndarray) -> np.ndarray:
 def prior(semilla: int = 20261223) -> np.ndarray:
     """Punto de partida del entrenamiento: seguir a la creencia del predictor.
 
-    Puntaje inicial = llegadas en ventana ESPERADAS que suma el candidato al sistema: la del
-    servicio (`p_ok`) + el cambio en el resto de la cola de destino (`d_cola`) + el cambio en la
-    cola que deja (`ganancia_origen`, solo repivot). Es la mision escrita en terminos de la
-    creencia, no una regla de negocio. La capa oculta arranca con pesos chicos al azar (semilla
-    fija) y salida 0, para que el entrenamiento la use desde la primera generacion.
+    Puntaje inicial = VALOR ESPERADO de la mision que suma el candidato al sistema:
+    * llegadas en ventana esperadas: la del servicio (`p_ok`) + el cambio en el resto de la cola de
+      destino (`d_cola`) + el cambio en la cola que deja (`ganancia_origen`, solo repivot);
+    * menos la perdida esperada por atraso (regla del CD, v2): la del servicio (`perdida`) + el
+      cambio en el resto de la cola de destino (`d_cola_perdida`) - la baja en la cola que deja
+      (`ganancia_origen_perdida`).
+    Es la mision escrita en terminos de la creencia, no una regla de negocio. La capa oculta arranca
+    con pesos chicos al azar (semilla fija) y salida 0, para que el entrenamiento la use desde la
+    primera generacion.
 
     No es una politica de produccion: es la linea base contra la que se mide lo APRENDIDO.
     """
@@ -137,6 +148,9 @@ def prior(semilla: int = 20261223) -> np.ndarray:
     w[_I["p_ok"]] = 1.0
     w[_I["d_cola"]] = 1.0
     w[_I["ganancia_origen"]] = 1.0
+    w[_I["perdida"]] = -1.0
+    w[_I["d_cola_perdida"]] = -1.0
+    w[_I["ganancia_origen_perdida"]] = 1.0
     return np.concatenate([W.ravel(), b, v, w, [0.0]])
 
 
@@ -238,6 +252,32 @@ def _recorte(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(x)))
 
 
+_RAIZ2 = math.sqrt(2.0)
+_RAIZ2PI = math.sqrt(2.0 * math.pi)
+
+
+def _exceso_esperado(eta: float, sigma: float, x: float) -> float:
+    """E[(T - x)+] con T ~ Normal(eta, sigma) = sigma*phi(d) + (eta - x)*(1 - Phi(d)), d = (x - eta)/sigma."""
+    s = max(float(sigma), 1e-6)
+    d = (float(x) - float(eta)) / s
+    return s * math.exp(-0.5 * d * d) / _RAIZ2PI + (float(eta) - float(x)) * 0.5 * math.erfc(d / _RAIZ2)
+
+
+def _perdida(eta: float, sigma: float, fin: float, umbral: float) -> float:
+    """Perdida esperada por atraso, en servicios: E[min((T - fin)+, umbral)] / umbral, en [0, 1].
+
+    Es la regla del CD (Seba 23-12: 1 h tarde = rechazado) escrita en terminos de la creencia
+    (ETA ~ Normal), igual que `p_ok` escribe "llegar en ventana". Aritmetica pura: ni un si-entonces.
+    """
+    u = max(float(umbral), 1e-6)
+    return _recorte((_exceso_esperado(eta, sigma, fin) - _exceso_esperado(eta, sigma, fin + u)) / u, 0.0, 1.0)
+
+
+def _perdidas(proy: Sequence[Proy], cola: Sequence[ServicioView], umbral: float) -> List[float]:
+    """Perdida esperada de cada servicio de una cola proyectada (mismo orden que `proy`)."""
+    return [_perdida(p.eta_cd, p.sigma_cd, s.ventana[1], umbral) for p, s in zip(proy, cola)]
+
+
 @dataclass
 class _Cand:
     servicio: ServicioView
@@ -248,7 +288,8 @@ class _Cand:
 
 
 def _estaticas(estado: Estado, s: ServicioView, c: CamionView, pos: int, largo: int, pr: Proy,
-               d_cola: float, ganancia_origen: float, es_actual: float, glob: Tuple[float, float, float]) -> np.ndarray:
+               d_cola: float, ganancia_origen: float, es_actual: float, glob: Tuple[float, float, float], *,
+               perdida: float, d_cola_perdida: float, ganancia_origen_perdida: float) -> np.ndarray:
     ahora = estado.ahora
     holgura = s.ventana[1] - pr.eta_cd
     return np.array([
@@ -270,6 +311,9 @@ def _estaticas(estado: Estado, s: ServicioView, c: CamionView, pos: int, largo: 
         glob[0],
         glob[1],
         glob[2],
+        _recorte(perdida, 0.0, 1.0),
+        _recorte(d_cola_perdida, -1.0, 3.0),
+        _recorte(ganancia_origen_perdida, -1.0, 3.0),
     ], dtype=float)
 
 
@@ -346,12 +390,16 @@ class _Tentativo:
         self.ocupado: Dict[str, bool] = {c.id: c.servicio_actual is not None for c in disp}
         self.arrancados: Dict[str, Proy] = {}
         self.tocados: set = set()
+        self.umbral = float(estado.cfg.umbral_rechazo_min)  # regla del CD: limite del mundo, no criterio
         self.base: Dict[str, float] = {}
+        self.base_perdida: Dict[str, float] = {}
         for cid in self.cola:
             self._rebase(cid)
 
     def _rebase(self, cid: str) -> None:
-        self.base[cid] = _suma_p(_proyectar_desde(self.estado, self.cam[cid], self.libre[cid], self.cola[cid]))
+        proy = _proyectar_desde(self.estado, self.cam[cid], self.libre[cid], self.cola[cid])
+        self.base[cid] = _suma_p(proy)
+        self.base_perdida[cid] = float(sum(_perdidas(proy, self.cola[cid], self.umbral)))
 
     def _arrancar(self, cid: str) -> None:
         if self.ocupado[cid] or not self.cola[cid]:
@@ -432,7 +480,7 @@ class CerebroPolicy:
     @staticmethod
     def _candidatos(estado: Estado, s: ServicioView, c: CamionView, tent: _Tentativo, umbral: float,
                     glob: Tuple[float, float, float], prometidos: Dict[str, float],
-                    ganancia_origen: float = 0.0) -> List[_Cand]:
+                    ganancia_origen: float = 0.0, ganancia_origen_perdida: float = 0.0) -> List[_Cand]:
         """Candidatos (s en c) en CUALQUIER posicion de la cola tentativa de c.
 
         Mascara del mundo, y nada mas: (1) el motor acepta solo confianza >= umbral; (2) lo que esta
@@ -443,16 +491,21 @@ class CerebroPolicy:
         cola = tent.cola[c.id]
         libre = tent.libre[c.id]
         base_c = tent.base[c.id]
+        base_l = tent.base_perdida[c.id]
         out: List[_Cand] = []
         for pos in range(len(cola) + 1):
-            proy = _proyectar_desde(estado, c, libre, cola[:pos] + [s] + cola[pos:])
+            lista = cola[:pos] + [s] + cola[pos:]
+            proy = _proyectar_desde(estado, c, libre, lista)
             pr = proy[pos]
             if not (pr.p_ok >= umbral - 1e-12):
                 continue
             if any(not (q.p_ok >= prometidos[q.servicio_id] - 1e-12) for q in proy if q.servicio_id in prometidos):
                 continue
             d_cola = _suma_p(proy) - pr.p_ok - base_c
-            est = _estaticas(estado, s, c, pos, len(cola), pr, d_cola, ganancia_origen, 0.0, glob)
+            perd = _perdidas(proy, lista, tent.umbral)
+            est = _estaticas(estado, s, c, pos, len(cola), pr, d_cola, ganancia_origen, 0.0, glob,
+                             perdida=perd[pos], d_cola_perdida=float(sum(perd)) - perd[pos] - base_l,
+                             ganancia_origen_perdida=ganancia_origen_perdida)
             out.append(_Cand(s, c, pos, pr, est))
         return out
 
@@ -526,23 +579,30 @@ class CerebroPolicy:
                 cur = s.camion
                 lista: List[_Cand] = []
                 gan = 0.0
+                gan_l = 0.0
                 if cur in tent.cola:
                     cola_cur = tent.cola[cur]
                     pos_cur = next((i for i, x in enumerate(cola_cur) if x.id == sid), None)
                     if pos_cur is not None:
                         c_cur = tent.cam[cur]
-                        pr = _proyectar_desde(estado, c_cur, tent.libre[cur], cola_cur)[pos_cur]
-                        est = _estaticas(estado, s, c_cur, pos_cur, len(cola_cur) - 1, pr, 0.0, 0.0, 1.0, glob)
+                        proy_cur = _proyectar_desde(estado, c_cur, tent.libre[cur], cola_cur)
+                        pr = proy_cur[pos_cur]
+                        perd_cur = _perdidas(proy_cur, cola_cur, tent.umbral)
+                        est = _estaticas(estado, s, c_cur, pos_cur, len(cola_cur) - 1, pr, 0.0, 0.0, 1.0, glob,
+                                         perdida=perd_cur[pos_cur], d_cola_perdida=0.0, ganancia_origen_perdida=0.0)
                         k0 = _Cand(s, c_cur, pos_cur, pr, est)
                         quedarse[sid] = k0
                         lista.append(k0)
                         sin_s = [x for x in cola_cur if x.id != sid]
-                        gan = _suma_p(_proyectar_desde(estado, c_cur, tent.libre[cur], sin_s)) - (tent.base[cur] - pr.p_ok)
+                        proy_sin = _proyectar_desde(estado, c_cur, tent.libre[cur], sin_s)
+                        gan = _suma_p(proy_sin) - (tent.base[cur] - pr.p_ok)
+                        # baja de la perdida esperada del RESTO de la cola actual si el servicio se va
+                        gan_l = (tent.base_perdida[cur] - perd_cur[pos_cur]) - float(sum(_perdidas(proy_sin, sin_s, tent.umbral)))
                 for c in disp:
                     if c.id == cur or c.id in s.camiones_previos:
                         continue
                     lista.extend(self._candidatos(estado, s, c, tent, cfg.conf_pivot, glob, prometidos,
-                                                  ganancia_origen=gan))
+                                                  ganancia_origen=gan, ganancia_origen_perdida=gan_l))
                 if lista and (len(lista) > 1 or sid not in quedarse):
                     grupos[sid] = lista
             if not grupos:
@@ -595,10 +655,12 @@ class CerebroPolicy:
             "accion": accion,
             "servicio": sid,
             "elegido": {"camion": refs[j].camion.id, "pos": refs[j].pos, "puntaje": round(float(q[j]), 4),
-                        "p_ok": round(float(refs[j].pr.p_ok), 4)},
+                        "p_ok": round(float(refs[j].pr.p_ok), 4),
+                        "perdida": round(float(refs[j].estaticas[_I["perdida"]]), 4)},
             "alternativas": [
                 {"camion": refs[i].camion.id, "pos": refs[i].pos, "puntaje": round(float(q[i]), 4),
-                 "p_ok": round(float(refs[i].pr.p_ok), 4)}
+                 "p_ok": round(float(refs[i].pr.p_ok), 4),
+                 "perdida": round(float(refs[i].estaticas[_I["perdida"]]), 4)}
                 for i in idx if i != j
             ][:3],
             "ventaja": None if ventaja is None else round(float(ventaja), 4),
