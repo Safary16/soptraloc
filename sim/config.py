@@ -37,9 +37,12 @@ class SimConfig:
     max_reprogramar_min: float = 180.0   # desplazamiento maximo de ventana al reprogramar (imp)
     # Limites duros opcionales por nodo anonimo/local (sin nombres de clientes).
     ventana_fin_max_por_destino: Dict[str, float] = field(default_factory=dict)
-    # Regla del CD (Seba, 23-12-2026: "1 hora atrasado es servicio rechazado"): llegar >= este atraso
-    # sobre el cierre de la ventana ORIGINAL = servicio rechazado. Hoy solo entra en las METRICAS y en
-    # la recompensa del cerebro: el motor todavia no devuelve al camion rechazado (limite declarado).
+    # Regla del CD (Seba, 23-12-2026: "1 hora atrasado es servicio rechazado"; 09:39: "desde la hora de
+    # programacion"): llegar >= este atraso sobre la HORA PROGRAMADA (cita = inicio de la ventana
+    # ORIGINAL) = servicio rechazado -> metricas `*_cita`. Las metricas v2 sin sufijo (`n_rechazados`,
+    # `perdida_atraso_eq`) lo miden desde el cierre de la ventana simulada (supuesto; se conservan para
+    # reproducir v2). Hoy solo entra en METRICAS y en la recompensa del cerebro: el motor todavia no
+    # devuelve al camion rechazado (limite declarado).
     umbral_rechazo_min: float = 60.0
 
     # ---- operador humano de respaldo ("lo manual queda de respaldo") ---------------
