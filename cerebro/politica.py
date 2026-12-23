@@ -6,10 +6,12 @@ QUE DECIDE
   o se mueve a otro camion.
 
 COMO DECIDE (sin reglas escritas por nadie)
-1. El MUNDO define lo posible. Candidato = (servicio, camion, posicion en la cola) que el motor
-   aceptaria: confianza >= `conf_asignar` (assign) o `conf_pivot` (repivot), camion presente, sin
-   volver a un camion del que ya se saco el servicio. Es la mascara de limites del mundo, no un
-   criterio: el motor rechazaria lo demas igual.
+1. El MUNDO define lo posible. Candidato = (servicio, camion, CUALQUIER posicion en la cola) que el
+   motor aceptaria: confianza >= `conf_asignar` (assign) o `conf_pivot` (repivot), camion presente,
+   sin volver a un camion del que ya se saco el servicio. Es la mascara de limites del mundo, no un
+   criterio. Ademas, lo que esta misma llamada ya le prometio al motor sigue cumpliendo su umbral al
+   cerrarla, y la confianza que se reporta es la FINAL (honesta). Las colas tentativas emulan al
+   motor, que arranca en el acto la cabeza lista de un camion libre (`_Tentativo`).
 2. Cada candidato se describe con el ESTADO observado y la CREENCIA del predictor calibrado que el
    motor entrega a cualquier politica (ETA, sigma y P(en ventana) del `Estado`). Ver `ENTRADAS`.
 3. Una red chica (MLP `ENTRADAS` -> 16 tanh -> 1, con salto lineal) le pone un PUNTAJE a cada
@@ -19,6 +21,8 @@ COMO DECIDE (sin reglas escritas por nadie)
    (`cerebro.entrenar`).
 
 QUE NO HACE
+* No espera: si un servicio tiene camion aceptable, se asigna en la misma llamada (limite declarado de
+  v1; el operador de respaldo toma lo que nadie acepta a los 30 min).
 * No lee el futuro: solo `Estado` (lo observable a `estado.ahora`).
 * No reprograma ventanas: la mision se mide contra la ventana original y reprogramar no la cumple.
 * No aplica limites del mundo: EXPO, cooldown, tope de re-pivotes, A->B->A y confianza minima los
@@ -43,7 +47,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from sim.interfaces import Alerta, Asignacion, Cambio, CamionView, Estado, ServicioView
-from sim.planning import Proy, _leg, cola_de, estado_libre, p_ok, posicion_edf
+from sim.planning import Proy, _leg, cola_de, estado_libre, p_ok
 
 from . import VERSION
 
@@ -252,7 +256,7 @@ def _estaticas(estado: Estado, s: ServicioView, c: CamionView, pos: int, largo: 
         float(pos >= largo),
         float(s.tipo_mov == "expo"),
         es_actual,
-        min(s.re_pivotes, 2) / 2.0,
+        min(s.re_pivotes, estado.cfg.max_re_pivotes) / max(1, estado.cfg.max_re_pivotes),
         float(c.en_falla),
         glob[0],
         glob[1],
@@ -314,6 +318,69 @@ def _matriz(grupos: Dict[str, List[_Cand]], orden_camiones: Dict[str, int], pres
 
 
 # ---------------------------------------------------------------------------------------
+# Colas tentativas: lo que el motor tendra tras aplicar lo emitido en ESTA llamada
+# ---------------------------------------------------------------------------------------
+class _Tentativo:
+    """Copia de las colas que emula `Engine._colocar` / `_aplicar_pivote` + `Engine._kick`.
+
+    El motor aplica la lista de a una: inserta en la posicion pedida y, si el camion esta libre y la
+    cabeza de su cola ya puede partir (`ahora + 1e-9 >= ready_t`), la arranca en el acto y la saca de
+    la cola. Sin esta emulacion las posiciones siguientes quedan corridas (hallazgo H1 de la review).
+    Es mecanica del mundo, no criterio de decision.
+    """
+
+    def __init__(self, estado: Estado, disp: Sequence[CamionView]) -> None:
+        self.estado = estado
+        self.cam: Dict[str, CamionView] = {c.id: c for c in disp}
+        self.libre: Dict[str, Tuple[float, str, float]] = {c.id: estado_libre(estado, c) for c in disp}
+        self.cola: Dict[str, List[ServicioView]] = {c.id: cola_de(estado, c) for c in disp}
+        self.ocupado: Dict[str, bool] = {c.id: c.servicio_actual is not None for c in disp}
+        self.arrancados: Dict[str, Proy] = {}
+        self.tocados: set = set()
+        self.base: Dict[str, float] = {}
+        for cid in self.cola:
+            self._rebase(cid)
+
+    def _rebase(self, cid: str) -> None:
+        self.base[cid] = _suma_p(_proyectar_desde(self.estado, self.cam[cid], self.libre[cid], self.cola[cid]))
+
+    def _arrancar(self, cid: str) -> None:
+        if self.ocupado[cid] or not self.cola[cid]:
+            return
+        cabeza = self.cola[cid][0]
+        if self.estado.ahora + 1e-9 >= cabeza.ready_t:
+            pr = _proyectar_desde(self.estado, self.cam[cid], self.libre[cid], [cabeza])[0]
+            self.arrancados[cabeza.id] = pr
+            self.libre[cid] = (pr.t_libre, cabeza.retorno, pr.sigma_libre ** 2)
+            self.cola[cid] = self.cola[cid][1:]
+            self.ocupado[cid] = True
+
+    def poner(self, cid: str, s: ServicioView, pos: int) -> None:
+        cola = self.cola[cid]
+        self.cola[cid] = cola[:pos] + [s] + cola[pos:]
+        self._arrancar(cid)
+        self._rebase(cid)
+        self.tocados.add(cid)
+
+    def sacar(self, cid: str, sid: str) -> None:
+        self.cola[cid] = [q for q in self.cola[cid] if q.id != sid]
+        self._arrancar(cid)
+        self._rebase(cid)
+        self.tocados.add(cid)
+
+    def proyeccion_final(self) -> Dict[str, Proy]:
+        """sid -> proyeccion al CERRAR la llamada (arrancados + colas de los camiones tocados)."""
+        out: Dict[str, Proy] = dict(self.arrancados)
+        for cid in sorted(self.tocados):
+            for pr in _proyectar_desde(self.estado, self.cam[cid], self.libre[cid], self.cola[cid]):
+                out.setdefault(pr.servicio_id, pr)
+        return out
+
+    def colas(self) -> Dict[str, Tuple[str, ...]]:
+        return {cid: tuple(q.id for q in cola) for cid, cola in self.cola.items()}
+
+
+# ---------------------------------------------------------------------------------------
 # La politica
 # ---------------------------------------------------------------------------------------
 class CerebroPolicy:
@@ -338,6 +405,9 @@ class CerebroPolicy:
         self.registrar = bool(registrar)
         self.max_registro = int(max_registro)
         self.bitacora: List[Dict[str, Any]] = []
+        #: colas que el cerebro espera que el motor tenga al aplicar lo ultimo que emitio (lo verifica un test)
+        self.colas_esperadas: Dict[str, Tuple[str, ...]] = {}
+        self.arranques_esperados: Tuple[str, ...] = ()
 
     # ------------------------------------------------------------------ utilidades
     def _anotar(self, entrada: Dict[str, Any]) -> None:
@@ -345,18 +415,26 @@ class CerebroPolicy:
             self.bitacora.append(entrada)
 
     @staticmethod
-    def _candidatos(estado: Estado, s: ServicioView, c: CamionView, libre: Tuple[float, str, float],
-                    cola: List[ServicioView], base_c: float, umbral: float,
-                    glob: Tuple[float, float, float], ganancia_origen: float = 0.0) -> List[_Cand]:
-        """Candidatos (s en c) en la posicion por fin de ventana y al final de la cola.
+    def _candidatos(estado: Estado, s: ServicioView, c: CamionView, tent: _Tentativo, umbral: float,
+                    glob: Tuple[float, float, float], prometidos: Dict[str, float],
+                    ganancia_origen: float = 0.0) -> List[_Cand]:
+        """Candidatos (s en c) en CUALQUIER posicion de la cola tentativa de c.
 
-        Mascara del mundo: solo los que el motor aceptaria (confianza >= umbral).
+        Mascara del mundo, y nada mas: (1) el motor acepta solo confianza >= umbral; (2) lo que esta
+        llamada ya le prometio al motor en este camion (`prometidos`: sid -> umbral) tiene que seguir
+        cumpliendo su umbral despues de la insercion, para que la confianza reportada al cerrar la
+        llamada sea verdad (hallazgo H3). La posicion la elige la red, no una regla (hallazgo H2).
         """
+        cola = tent.cola[c.id]
+        libre = tent.libre[c.id]
+        base_c = tent.base[c.id]
         out: List[_Cand] = []
-        for pos in sorted({posicion_edf(cola, s), len(cola)}):
+        for pos in range(len(cola) + 1):
             proy = _proyectar_desde(estado, c, libre, cola[:pos] + [s] + cola[pos:])
             pr = proy[pos]
-            if pr.p_ok + 1e-12 < umbral:
+            if not (pr.p_ok >= umbral - 1e-12):
+                continue
+            if any(not (q.p_ok >= prometidos[q.servicio_id] - 1e-12) for q in proy if q.servicio_id in prometidos):
                 continue
             d_cola = _suma_p(proy) - pr.p_ok - base_c
             est = _estaticas(estado, s, c, pos, len(cola), pr, d_cola, ganancia_origen, 0.0, glob)
@@ -373,19 +451,17 @@ class CerebroPolicy:
         orden = {c.id: k for k, c in enumerate(disp)}
         glob = _globales(estado, disp)
         presion = _presion(estado, disp)
-        libre = {c.id: estado_libre(estado, c) for c in disp}
-        tent = {c.id: cola_de(estado, c) for c in disp}
-        base = {c.id: _suma_p(_proyectar_desde(estado, c, libre[c.id], tent[c.id])) for c in disp}
+        tent = _Tentativo(estado, disp)
+        prometidos: Dict[str, float] = {}
         cand: Dict[Tuple[str, str], List[_Cand]] = {}
         for c in disp:
             for s in pend:
-                cand[(s.id, c.id)] = self._candidatos(estado, s, c, libre[c.id], tent[c.id], base[c.id],
-                                                      cfg.conf_asignar, glob)
+                cand[(s.id, c.id)] = self._candidatos(estado, s, c, tent, cfg.conf_asignar, glob, prometidos)
         restantes = {s.id: s for s in pend}
-        out: List[Asignacion] = []
+        elegidos: List[Tuple[_Cand, float]] = []
         while restantes:
             grupos = {}
-            for sid in restantes:
+            for sid in sorted(restantes):
                 lista = [k for c in disp for k in cand[(sid, c.id)]]
                 if lista:
                     grupos[sid] = lista
@@ -395,20 +471,23 @@ class CerebroPolicy:
             q = puntuar(X, self.theta)
             j = int(np.argmax(q))
             k = refs[j]
-            s, c = k.servicio, k.camion
-            out.append(Asignacion(
-                servicio_id=s.id, camion_id=c.id, confianza=float(k.pr.p_ok), eta_cd_min=float(k.pr.eta_cd),
-                posicion=int(k.pos), motivo=f"{VERSION}:{float(q[j]):.4f}",
-            ))
-            self._anotar(self._por_que(estado, "asignar", s.id, j, q, refs))
-            del restantes[s.id]
-            nueva = tent[c.id][: k.pos] + [s] + tent[c.id][k.pos :]
-            tent[c.id] = nueva
-            base[c.id] = _suma_p(_proyectar_desde(estado, c, libre[c.id], nueva))
+            elegidos.append((k, float(q[j])))
+            self._anotar(self._por_que(estado, "asignar", k.servicio.id, j, q, refs))
+            del restantes[k.servicio.id]
+            prometidos[k.servicio.id] = cfg.conf_asignar
+            tent.poner(k.camion.id, k.servicio, k.pos)
             for sid in restantes:
-                cand[(sid, c.id)] = self._candidatos(estado, restantes[sid], c, libre[c.id], nueva, base[c.id],
-                                                     cfg.conf_asignar, glob)
-        return out
+                cand[(sid, k.camion.id)] = self._candidatos(estado, restantes[sid], k.camion, tent,
+                                                            cfg.conf_asignar, glob, prometidos)
+        final = tent.proyeccion_final()
+        self.colas_esperadas = tent.colas()
+        self.arranques_esperados = tuple(sorted(tent.arrancados))
+        return [
+            Asignacion(servicio_id=k.servicio.id, camion_id=k.camion.id,
+                       confianza=float(final[k.servicio.id].p_ok), eta_cd_min=float(final[k.servicio.id].eta_cd),
+                       posicion=int(k.pos), motivo=f"{VERSION}:{puntaje:.4f}")
+            for k, puntaje in elegidos
+        ]
 
     # ------------------------------------------------------------------ repivot
     def repivot(self, estado: Estado, alertas: Sequence[Alerta]) -> Sequence[Cambio]:
@@ -420,43 +499,36 @@ class CerebroPolicy:
         orden = {c.id: k for k, c in enumerate(disp)}
         glob = _globales(estado, disp)
         presion = _presion(estado, disp)
-        libre = {c.id: estado_libre(estado, c) for c in disp}
-        tent = {c.id: cola_de(estado, c) for c in disp}
-        base = {c.id: _suma_p(_proyectar_desde(estado, c, libre[c.id], tent[c.id])) for c in disp}
-        cambios: List[Cambio] = []
+        tent = _Tentativo(estado, disp)
+        prometidos: Dict[str, float] = {}
+        movidos: List[Tuple[_Cand, float]] = []
         pendientes = [sid for sid in en_juego if estado.servicio(sid).estado == "asignado"]
         while pendientes:
             grupos: Dict[str, List[_Cand]] = {}
             quedarse: Dict[str, _Cand] = {}
             for sid in pendientes:
                 s = estado.servicio(sid)
-                lista: List[_Cand] = []
                 cur = s.camion
-                p_actual = None
-                if cur in tent:
-                    cola_cur = tent[cur]
-                    pos_cur = next((i for i, q in enumerate(cola_cur) if q.id == sid), None)
+                lista: List[_Cand] = []
+                gan = 0.0
+                if cur in tent.cola:
+                    cola_cur = tent.cola[cur]
+                    pos_cur = next((i for i, x in enumerate(cola_cur) if x.id == sid), None)
                     if pos_cur is not None:
-                        proy = _proyectar_desde(estado, estado.camion(cur), libre[cur], cola_cur)
-                        pr = proy[pos_cur]
-                        p_actual = pr
-                        est = _estaticas(estado, s, estado.camion(cur), pos_cur, len(cola_cur) - 1, pr,
-                                         0.0, 0.0, 1.0, glob)
-                        k0 = _Cand(s, estado.camion(cur), pos_cur, pr, est)
+                        c_cur = tent.cam[cur]
+                        pr = _proyectar_desde(estado, c_cur, tent.libre[cur], cola_cur)[pos_cur]
+                        est = _estaticas(estado, s, c_cur, pos_cur, len(cola_cur) - 1, pr, 0.0, 0.0, 1.0, glob)
+                        k0 = _Cand(s, c_cur, pos_cur, pr, est)
                         quedarse[sid] = k0
                         lista.append(k0)
-                        sin_s = [q for q in cola_cur if q.id != sid]
-                        gan = _suma_p(_proyectar_desde(estado, estado.camion(cur), libre[cur], sin_s)) - (base[cur] - pr.p_ok)
-                    else:
-                        gan = 0.0
-                else:
-                    gan = 0.0
+                        sin_s = [x for x in cola_cur if x.id != sid]
+                        gan = _suma_p(_proyectar_desde(estado, c_cur, tent.libre[cur], sin_s)) - (tent.base[cur] - pr.p_ok)
                 for c in disp:
                     if c.id == cur or c.id in s.camiones_previos:
                         continue
-                    lista.extend(self._candidatos(estado, s, c, libre[c.id], tent[c.id], base[c.id],
-                                                  cfg.conf_pivot, glob, ganancia_origen=gan))
-                if lista and (len(lista) > 1 or p_actual is None):
+                    lista.extend(self._candidatos(estado, s, c, tent, cfg.conf_pivot, glob, prometidos,
+                                                  ganancia_origen=gan))
+                if lista and (len(lista) > 1 or sid not in quedarse):
                     grupos[sid] = lista
             if not grupos:
                 break
@@ -466,11 +538,12 @@ class CerebroPolicy:
             for sid in sorted(grupos):
                 idx = [i for i, k in enumerate(refs) if k.servicio.id == sid]
                 k0 = quedarse.get(sid)
-                q0 = max((q[i] for i in idx if refs[i] is k0), default=-math.inf)
                 mov = [i for i in idx if refs[i] is not k0]
                 if not mov:
                     continue
                 i1 = max(mov, key=lambda i: (q[i], -i))
+                # sin opcion "quedarse" (cola actual no visible) mover gana por construccion, con margen finito
+                q0 = next((q[i] for i in idx if refs[i] is k0), q[i1] - 1.0)
                 ventaja = float(q[i1] - q0)
                 if ventaja > 0.0 and (mejor is None or ventaja > mejor[0]):
                     mejor = (ventaja, i1)
@@ -478,19 +551,22 @@ class CerebroPolicy:
                 break
             ventaja, j = mejor
             k = refs[j]
-            s, c = k.servicio, k.camion
-            cambios.append(Cambio(s.id, "reasignar", float(k.pr.p_ok), camion_id=c.id, posicion=int(k.pos),
-                                  motivo=f"{VERSION}:{ventaja:.4f}"))
+            s = k.servicio
+            movidos.append((k, ventaja))
             self._anotar(self._por_que(estado, "mover", s.id, j, q, refs, ventaja=ventaja))
-            cur = s.camion
-            if cur in tent:
-                tent[cur] = [x for x in tent[cur] if x.id != s.id]
-                base[cur] = _suma_p(_proyectar_desde(estado, estado.camion(cur), libre[cur], tent[cur]))
-            nueva = tent[c.id][: k.pos] + [s] + tent[c.id][k.pos :]
-            tent[c.id] = nueva
-            base[c.id] = _suma_p(_proyectar_desde(estado, c, libre[c.id], nueva))
+            prometidos[s.id] = cfg.conf_pivot
+            if s.camion in tent.cola:
+                tent.sacar(s.camion, s.id)
+            tent.poner(k.camion.id, s, k.pos)
             pendientes = [sid for sid in pendientes if sid != s.id]
-        return cambios
+        final = tent.proyeccion_final()
+        self.colas_esperadas = tent.colas()
+        self.arranques_esperados = tuple(sorted(tent.arrancados))
+        return [
+            Cambio(k.servicio.id, "reasignar", float(final[k.servicio.id].p_ok), camion_id=k.camion.id,
+                   posicion=int(k.pos), motivo=f"{VERSION}:{v:.4f}")
+            for k, v in movidos
+        ]
 
     # ------------------------------------------------------------------ explicacion
     def _por_que(self, estado: Estado, accion: str, sid: str, j: int, q: np.ndarray, refs: List[_Cand],

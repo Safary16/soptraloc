@@ -18,6 +18,7 @@ import ast
 import inspect
 import json
 import os
+import textwrap
 from pathlib import Path
 
 import numpy as np
@@ -26,9 +27,12 @@ import pytest
 import cerebro.politica as cp
 from cerebro.entrenar import _fuera_del_repo, _rangos_centrados
 from sim import anon_bridge
-from sim.planning import cola_de, estado_libre, proyectar_cola
+from sim.config import SimConfig
+from sim.engine import Engine
+from sim.planning import Proy, cola_de, estado_libre, proyectar_cola
 from sim.policies import GreedyBaselinePolicy, crear_politica
 from sim.predictors import TablaMedianasPredictor
+from sim.scenarios import generar_mundo
 
 from .dobles import correr
 
@@ -42,7 +46,7 @@ def pred(datos_sinteticos):
 
 # ------------------------------------------------------------------ sin reglas en el puntaje
 def _arbol(func) -> ast.AST:
-    return ast.parse(inspect.getsource(func).lstrip())
+    return ast.parse(textwrap.dedent(inspect.getsource(func)))
 
 
 def test_puntaje_es_la_red_sin_ramas_ni_comparaciones():
@@ -76,6 +80,55 @@ def test_entradas_y_arquitectura_cuadran():
     # el prior puntua exactamente las llegadas en ventana esperadas del sistema
     esperado = X[:, cp._I["p_ok"]] + X[:, cp._I["d_cola"]] + X[:, cp._I["ganancia_origen"]]
     assert np.allclose(q, esperado)
+
+
+def test_la_seleccion_no_compara_el_estado_contra_numeros_escritos_a_mano():
+    """En la seleccion solo hay mascara del mundo (umbrales de `cfg`) y comparacion de puntajes."""
+    permitidos = {0, 0.0, 1, 1.0, 1e-12, 1e-9}
+    for func in (cp.CerebroPolicy._candidatos, cp.CerebroPolicy.assign, cp.CerebroPolicy.repivot,
+                 cp._Tentativo._arrancar):
+        for nodo in ast.walk(_arbol(func)):
+            if isinstance(nodo, ast.Compare):
+                for sub in ast.walk(nodo):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, (int, float)) and not isinstance(sub.value, bool):
+                        assert sub.value in permitidos, f"{func.__name__}: umbral escrito a mano {sub.value}"
+
+
+def test_de_la_config_solo_lee_los_umbrales_del_mundo():
+    arbol = ast.parse(Path(cp.__file__).read_text())
+    leidos = set()
+    for n in ast.walk(arbol):
+        if isinstance(n, ast.Attribute):
+            v = n.value
+            if (isinstance(v, ast.Name) and v.id == "cfg") or (isinstance(v, ast.Attribute) and v.attr == "cfg"):
+                leidos.add(n.attr)
+    assert leidos <= {"conf_asignar", "conf_pivot", "max_re_pivotes"}, sorted(leidos)
+
+
+def test_orden_de_las_entradas_estaticas(datos_sinteticos, pred):
+    capt = {}
+
+    class _Captura(GreedyBaselinePolicy):
+        def assign(self, estado):
+            if "e" not in capt and estado.pendientes() and estado.disponibles():
+                capt["e"] = estado
+            return super().assign(estado)
+
+    correr(datos_sinteticos, _Captura(), "normal", 7700, predictor=pred)
+    e = capt["e"]
+    s, c = e.pendientes()[0], e.disponibles()[0]
+    pr = Proy(s.id, e.ahora + 60.0, s.ventana[1] - 30.0, 20.0, 0.123, e.ahora + 300.0, 25.0)
+    est = cp._estaticas(e, s, c, 1, 3, pr, -0.5, 0.7, 1.0, (0.1, 0.2, 0.3))
+    assert est.shape == (cp.N_ESTATICAS,)
+    assert est[cp._I["p_ok"]] == 0.123
+    assert est[cp._I["holgura_h"]] == pytest.approx(0.25)
+    assert est[cp._I["espera_inicio_h"]] == pytest.approx(0.25)
+    assert est[cp._I["d_cola"]] == -0.5
+    assert est[cp._I["ganancia_origen"]] == 0.7
+    assert est[cp._I["largo_cola"]] == 1.0
+    assert est[cp._I["al_final"]] == 0.0
+    assert est[cp._I["es_actual"]] == 1.0
+    assert (est[cp._I["hora_sin"]], est[cp._I["hora_cos"]], est[cp._I["libres"]]) == (0.1, 0.2, 0.3)
 
 
 # ------------------------------------------------------------------ espejo de proyeccion
@@ -124,6 +177,79 @@ def test_juega_dentro_de_los_limites_del_mundo(datos_sinteticos, pred):
         assert m["max_re_pivotes_servicio"] <= 2
         hubo_pivotes += m["n_pivotes"]
     assert hubo_pivotes > 0, "ningun pivote en 8 dias duros: el test no ejercita repivot"
+
+
+class _MotorVerifica(Engine):
+    """Motor que, tras aplicar lo que emite el cerebro, compara sus colas REALES con las esperadas."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.verificaciones = 0
+        self.con_arranque = 0
+        self.confianzas = []
+
+    def _verificar(self):
+        esperadas = self.policy.colas_esperadas
+        for c in self.camiones:
+            if c.id in esperadas:
+                real = tuple(self.servicios[i].id for i in c.cola)
+                assert real == esperadas[c.id], (self.t, c.id, real, esperadas[c.id])
+        actuales = {c.actual.id for c in self.camiones if c.actual is not None}
+        assert set(self.policy.arranques_esperados) <= actuales
+        self.con_arranque += bool(self.policy.arranques_esperados)
+        self.verificaciones += 1
+
+    def _h_asignar(self):
+        if not any(s.estado == "pendiente" and s.conocido and s.parent is None for s in self.servicios):
+            return
+        salida = self.policy.assign(self._snapshot())
+        for a in salida:
+            self._aplicar_asignacion(a)
+        self.confianzas.extend(a.confianza for a in salida)
+        if salida:
+            self._verificar()
+
+    def _detectar_y_pivotear(self):
+        estado = self._snapshot()
+        alertas = self.detector.evaluar(estado)
+        if not alertas:
+            return
+        indice = {a.servicio_id: a for a in alertas}
+        cambios = self.policy.repivot(estado, alertas)
+        for ch in cambios:
+            self._procesar_cambio(ch, indice)
+        if cambios:
+            self._verificar()
+
+
+def test_colas_tentativas_coinciden_con_el_motor_y_confianza_honesta(datos_sinteticos, pred):
+    """H1 + H3: tras cada tanda, colas del motor == colas esperadas; confianza final >= umbral."""
+    cfg = SimConfig().con(modo_pivote="active")
+    total, con_arranque = 0, 0
+    pesos = [cp.prior()] + [cp.prior() + np.random.default_rng(300 + k).normal(0, 0.5, cp.n_parametros()) for k in range(2)]
+    for kp, th in enumerate(pesos):
+        for j, estrato in enumerate(ESTRATOS):
+            mundo = generar_mundo(datos_sinteticos, 7800 + 10 * kp + j, estrato, cfg)
+            eng = _MotorVerifica(mundo, cp.CerebroPolicy(theta=th), pred, cfg=cfg)
+            res = eng.run()
+            assert res["metricas"]["n_asig_bajo_umbral"] == 0
+            assert all(x >= cfg.conf_asignar - 1e-12 for x in eng.confianzas)
+            total += eng.verificaciones
+            con_arranque += eng.con_arranque
+    assert total > 20, "pocas tandas verificadas: el test no prueba nada"
+    assert con_arranque > 0, "ninguna tanda con arranque inmediato: no ejercita el hallazgo H1"
+
+
+@pytest.mark.parametrize("k", range(4))
+def test_fuzz_pesos_al_azar_respetan_los_limites(datos_sinteticos, pred, k):
+    th = cp.prior() + np.random.default_rng(100 + k).normal(0, 0.5, cp.n_parametros())
+    for j, estrato in enumerate(ESTRATOS):
+        res = correr(datos_sinteticos, cp.CerebroPolicy(theta=th), estrato, 7600 + 10 * k + j, predictor=pred)["resultado"]
+        m, b = res["metricas"], res["bloqueos"]
+        assert m["n_asig_invalidas"] == 0 and m["n_asig_bajo_umbral"] == 0
+        for motivo in ("CONFIANZA_BAJA", "ANTI_LOOP_ABA", "EXPO_INMUTABLE", "NO_PIVOTABLE_TIPO", "CAMBIO_INVALIDO",
+                       "CAMION_NO_DISPONIBLE"):
+            assert b.get(motivo, 0) == 0, f"theta {k}, {estrato}: intento fuera de limites {motivo}"
 
 
 def test_determinista_mismo_dia_mismo_resultado(datos_sinteticos, pred):

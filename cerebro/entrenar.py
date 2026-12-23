@@ -207,6 +207,8 @@ def entrenar(a: argparse.Namespace) -> int:
                 "centro": c, "greedy": gr, "delta_vs_greedy": c - gr,
                 "pob_media": float(np.mean(np.concatenate([mas, menos]))),
                 "pob_max": float(np.max(np.concatenate([mas, menos]))),
+                # cuantas aptitudes distintas hubo: si son casi todas iguales, sigma no alcanza a mover decisiones
+                "aptitudes_distintas": int(len(np.unique(np.concatenate([mas, menos])))),
                 "servicios": float(sum(m["n_servicios"] for m in r["centro"].values())),
                 "pivotes_centro": float(sum(m["n_pivotes"] for m in r["centro"].values())),
                 "pivotes_greedy": float(sum(m["n_pivotes"] for m in r["greedy"].values())),
@@ -231,7 +233,7 @@ def entrenar(a: argparse.Namespace) -> int:
             _escribir_json(ruta_estado, {"gen": gen, "theta": theta.tolist(), "theta0": theta0.tolist(),
                                          "adam": adam.a_dict(), "mejor": mejor, "val_greedy": val_greedy})
             print(f"[cerebro] gen {gen:3d} | centro {c:.0f} vs greedy {gr:.0f} (D {c - gr:+.0f}) | "
-                  f"pob {fila['pob_media']:.1f}/{fila['pob_max']:.0f} | piv {fila['pivotes_centro']:.0f}/{fila['pivotes_greedy']:.0f} | "
+                  f"pob {fila['pob_media']:.1f}/{fila['pob_max']:.0f} ({fila['aptitudes_distintas']} distintas) | piv {fila['pivotes_centro']:.0f}/{fila['pivotes_greedy']:.0f} | "
                   f"man {fila['manual_centro']:.0f}/{fila['manual_greedy']:.0f} | |dtheta| {fila['norma_paso']:.3f}"
                   + (f" | VAL {fila['val']:.0f} vs greedy {val_greedy:.0f}" if "val" in fila else "")
                   + f" | {fila['seg']:.0f}s", flush=True)
