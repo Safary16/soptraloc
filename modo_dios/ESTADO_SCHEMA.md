@@ -88,3 +88,30 @@ nodo del simulador (destino del servicio o nodo actual/ruta del camion). Reglas:
 `<prefijo>_estado_<indice:04d>_t<t_min:04d>.json` (un JSON compacto por snapshot) y devuelve las
 rutas. Rechaza un `out_dir` dentro del repo publico. `validar_estado(doc)` devuelve la lista de
 errores de esquema (vacia = valido).
+
+## Estado vivo para el RADAR (extension opcional de salida)
+
+`modo_dios.radar.EscritorRadar` publica UN solo `estado.json` actualizado en cada marca de muestreo.
+El objeto base de arriba se mantiene byte a byte bajo las mismas seis claves; el archivo vivo agrega
+solo dos claves opcionales en el nivel superior, que el RADAR tambien acepta:
+
+* `decisiones[]`: bitacora normalizada de la politica, sin volver a decidir. Cada entrada contiene
+  `servicio`, `accion`, `elegido`, `candidatos` (elegido + hasta 3 alternativas), `por_que_no_otros`,
+  `costo_cambio`, `restricciones_aplicadas` y el estado de guardas al publicar. El cerebro aporta su
+  `bitacora` con puntajes y pesos; greedy aporta ETA/P(en ventana); CP-SAT aporta plan, diff, costo y
+  motivos de congelado. Si una politica no conserva un ranking (p. ej. el solver CP-SAT), se muestra
+  esa limitacion y nunca se inventan candidatos.
+* `restricciones`: EXPO inmutable, congelado de 45 min cuando aplica al autopivot CP-SAT, cooldown de
+  15 min, maximo de 2 re-pivotes, anti-loop A->B->A y costo de cambio declarado por la politica.
+
+La escritura es atomica (`*.json.parcial` + `replace`), fuera del repo, directorio 700 y archivo 600.
+La ruta se usa directamente como `SOPTRALOC_RADAR_ESTADO_JSON` y la vista con `fuente=archivo`.
+
+```bash
+python -m modo_dios --escenario dia_normal --politica greedy --hasta 18:00 \
+  --paso 5 --radar-estado <RUTA_PRIVADA>/estado.json
+```
+
+Las politicas `planner` y `cerebro` reutilizan los enchufes ya existentes. La segunda exige el paquete
+del cerebro, `SOPTRALOC_CEREBRO_DEMO=on` y `SOPTRALOC_CEREBRO_PESOS=<RUTA_PRIVADA>/pesos.json`; no se
+auto-habilita ni cambia el motor de decision del despliegue.

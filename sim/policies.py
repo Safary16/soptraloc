@@ -29,8 +29,66 @@ from .planning import cola_de, p_ok, posicion_edf, proyectar_cola
 class GreedyBaselinePolicy:
     nombre = "greedy"
 
-    def __init__(self, delta_mejora: float = 0.10):
+    def __init__(self, delta_mejora: float = 0.10, registrar: bool = False,
+                 max_registro: int = 2000):
         self.delta_mejora = float(delta_mejora)
+        self.registrar = bool(registrar)
+        self.max_registro = int(max_registro)
+        self.bitacora: List[Dict[str, Any]] = []
+
+    def _anotar(self, entrada: Dict[str, Any]) -> None:
+        """Observacion opt-in: nunca participa del ranking ni cambia la accion devuelta."""
+        if self.registrar and len(self.bitacora) < self.max_registro:
+            self.bitacora.append(entrada)
+
+    @staticmethod
+    def _candidato(c, pr, pos=None) -> Dict[str, Any]:
+        return {
+            "camion": c.id,
+            "pos": pos,
+            "eta_min": round(float(pr.eta_cd), 4),
+            "p_ok": round(float(pr.p_ok), 4),
+        }
+
+    def _anotar_repivot(self, estado: Estado, alerta: Alerta, servicio,
+                        accion: str, motivo: str, candidatos, elegido=None,
+                        nueva_ventana=None) -> None:
+        if not self.registrar:
+            return
+        ordenados = sorted(candidatos, key=lambda x: x[0])
+        alternativas = [
+            self._candidato(c, pr, pos)
+            for _clave, c, pos, pr in ordenados
+            if elegido is None or c.id != elegido["camion"]
+        ][:3]
+        if elegido is None:
+            elegido = {
+                "camion": alerta.camion_id,
+                "eta_min": round(float(alerta.eta_cd_min), 4),
+                "p_ok": round(float(alerta.p_ok), 4),
+            }
+        entrada = {
+            "t": round(float(estado.ahora), 3),
+            "accion": accion,
+            "servicio": servicio.id,
+            "elegido": elegido,
+            "alternativas": alternativas,
+            "ventaja": round(float(elegido["p_ok"] - alerta.p_ok), 4),
+            "motivo": motivo,
+            "costo_cambio_min": None,
+            "costo_cambio_motivo": (
+                "greedy no usa un costo temporal fijo: exige conf_pivot y "
+                f"mejora de p_ok >= {self.delta_mejora:.2f}"
+            ),
+            "restricciones": [
+                f"confianza de pivote >= {estado.cfg.conf_pivot:.2f}",
+                f"mejora de p_ok >= {self.delta_mejora:.2f}",
+                "sin volver a un camion previo",
+            ],
+        }
+        if nueva_ventana is not None:
+            entrada["elegido"]["nueva_ventana"] = [round(float(x), 3) for x in nueva_ventana]
+        self._anotar(entrada)
 
     # ------------------------------------------------------------------ assign
     def assign(self, estado: Estado) -> Sequence[Asignacion]:
@@ -39,9 +97,11 @@ class GreedyBaselinePolicy:
         tent = {c.id: cola_de(estado, c) for c in disp}
         for s in sorted(estado.pendientes(), key=lambda x: (x.ventana[1], x.ventana[0], x.id)):
             mejor = None
+            candidatos = []
             for c in disp:
                 pr = proyectar_cola(estado, c, tent[c.id] + [s])[-1]
                 clave = (pr.eta_cd, c.id)
+                candidatos.append((clave, c, pr))
                 if mejor is None or clave < mejor[0]:
                     mejor = (clave, c, pr)
             if mejor is None:
@@ -56,6 +116,21 @@ class GreedyBaselinePolicy:
                     motivo="menor_eta_predicha",
                 )
             )
+            self._anotar({
+                "t": round(float(estado.ahora), 3),
+                "accion": "asignar",
+                "servicio": s.id,
+                "elegido": self._candidato(c, pr, len(tent[c.id])),
+                "alternativas": [
+                    self._candidato(c_alt, pr_alt, len(tent[c_alt.id]))
+                    for _clave, c_alt, pr_alt in sorted(candidatos, key=lambda x: x[0])
+                    if c_alt.id != c.id
+                ][:3],
+                "motivo": "menor_eta_predicha",
+                "costo_cambio_min": 0.0,
+                "costo_cambio_motivo": "asignacion inicial: no hay camion previo que reemplazar",
+                "restricciones": [f"confianza de asignacion >= {estado.cfg.conf_asignar:.2f}"],
+            })
             tent[c.id].append(s)
         return out
 
@@ -69,6 +144,7 @@ class GreedyBaselinePolicy:
         for a in urgentes:
             s = estado.servicio(a.servicio_id)
             mejor = None
+            candidatos = []
             for c in disp:
                 if c.id == a.camion_id or c.en_falla or c.id in s.camiones_previos:
                     continue
@@ -76,6 +152,7 @@ class GreedyBaselinePolicy:
                 pos = posicion_edf(base, s)
                 pr = proyectar_cola(estado, c, base[:pos] + [s] + base[pos:])[pos]
                 clave = (-pr.p_ok, pr.eta_cd, c.id)
+                candidatos.append((clave, c, pos, pr))
                 if mejor is None or clave < mejor[0]:
                     mejor = (clave, c, pos, pr)
             if mejor is not None:
@@ -83,6 +160,10 @@ class GreedyBaselinePolicy:
                 if pr.p_ok >= cfg.conf_pivot and pr.p_ok >= a.p_ok + self.delta_mejora:
                     cambios.append(
                         Cambio(s.id, "reasignar", pr.p_ok, camion_id=c.id, posicion=pos, motivo="mayor_p_ok")
+                    )
+                    self._anotar_repivot(
+                        estado, a, s, "mover", "mayor_p_ok", candidatos,
+                        elegido=self._candidato(c, pr, pos),
                     )
                     if a.camion_id in tent:
                         tent[a.camion_id] = [q for q in tent[a.camion_id] if q.id != s.id]
@@ -103,6 +184,15 @@ class GreedyBaselinePolicy:
                             motivo="ventana_inalcanzable",
                         )
                     )
+                    self._anotar_repivot(
+                        estado, a, s, "reprogramar", "ventana_inalcanzable", candidatos,
+                        nueva_ventana=(w0 + shift, w1 + shift),
+                    )
+                    continue
+            self._anotar_repivot(
+                estado, a, s, "mantener",
+                "sin_alternativa_con_confianza_y_mejora_suficientes", candidatos,
+            )
         return cambios
 
 

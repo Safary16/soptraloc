@@ -109,9 +109,18 @@ class PlannerPolicy:
     nombre = "planner_cpsat"
 
     def __init__(self, limite_seg: float = 1.5, workers: int = 1, seed: int = 20261219,
-                 costo_cambio_min: float = 20.0, min_mejora_min: float = 10.0):
+                 costo_cambio_min: float = 20.0, min_mejora_min: float = 10.0,
+                 registrar: bool = False, max_registro: int = 2000):
         self._pp = ParametrosPlanner(limite_seg=limite_seg, workers=workers, seed=seed)
         self._pv = ParametrosPivote(costo_cambio_min=costo_cambio_min, min_mejora_min=min_mejora_min)
+        self.registrar = bool(registrar)
+        self.max_registro = int(max_registro)
+        self.bitacora: List[Dict[str, object]] = []
+
+    def _anotar(self, entrada: Dict[str, object]) -> None:
+        """Bitacora derivada del plan ya resuelto; no agrega objetivos ni restricciones."""
+        if self.registrar and len(self.bitacora) < self.max_registro:
+            self.bitacora.append(entrada)
 
     # ------------------------------------------------------------------ helpers
     def _build(self, estado) -> tuple:
@@ -232,11 +241,31 @@ class PlannerPolicy:
             orden.setdefault(a.camion_id, 0)
             pos = orden[a.camion_id]
             orden[a.camion_id] += 1
+            conf = self._confianza(estado, a.servicio_id, a.fin, a.camion_id, 0.0)
             out.append(Asignacion(
                 servicio_id=a.servicio_id, camion_id=a.camion_id,
-                confianza=self._confianza(estado, a.servicio_id, a.fin, a.camion_id, 0.0),
+                confianza=conf,
                 eta_cd_min=a.fin, posicion=pos, motivo=f"cpsat_p50 (estado {plan.estado})",
             ))
+            self._anotar({
+                "t": round(float(estado.ahora), 3),
+                "accion": "asignar",
+                "servicio": a.servicio_id,
+                "elegido": {
+                    "camion": a.camion_id, "pos": pos, "eta_min": round(float(a.fin), 4),
+                    "p_ok": round(float(conf), 4), "costo_plan": round(float(plan.objetivo), 4),
+                },
+                "alternativas": [],
+                "motivo": f"cpsat_p50 (estado {plan.estado}); el solver no conserva un ranking por camion",
+                "costo_cambio_min": 0.0,
+                "costo_cambio_motivo": "asignacion inicial: no hay camion previo que reemplazar",
+                "restricciones": [
+                    "plan CP-SAT factible",
+                    "EXPO con ventana dura",
+                    "servicios iniciados/congelados fijados por el plan previo",
+                    f"congelado de salida: {self._pv.freeze_horizon_min:.0f} min",
+                ],
+            })
         return out
 
     def repivot(self, estado, alertas) -> Sequence:
@@ -260,4 +289,40 @@ class PlannerPolicy:
             conf = self._confianza(estado, c.servicio_id, a.fin if a else 0.0, c.camion_despues, 0.0)
             out.append(Cambio(c.servicio_id, "reasignar", conf, camion_id=c.camion_despues,
                               motivo=f"autopivot: {c.motivo}"))
+        for c in diff:
+            asignacion = plan2.asignacion_de(c.servicio_id, 0)
+            elegido = {
+                "camion": c.camion_despues,
+                "eta_min": None if asignacion is None else round(float(asignacion.fin), 4),
+                "costo_plan": round(float(plan2.objetivo), 4),
+            }
+            alternativas = []
+            if c.camion_antes and c.camion_antes != c.camion_despues:
+                alternativas.append({
+                    "camion": c.camion_antes,
+                    "por_que": "plan de referencia/conservador descartado: " + c.motivo,
+                })
+            accion = {
+                "reasignar": "mover", "asignar": "asignar", "mantener": "mantener",
+                "congelar": "mantener", "expo_inmutable": "mantener",
+            }.get(c.tipo, c.tipo)
+            self._anotar({
+                "t": round(float(estado.ahora), 3),
+                "accion": accion,
+                "servicio": c.servicio_id,
+                "elegido": elegido,
+                "alternativas": alternativas,
+                "motivo": f"autopivot: {c.motivo}; {resumen['decision']}",
+                "costo_cambio_min": self._pv.costo_cambio_min if c.tipo == "reasignar" else 0.0,
+                "costo_cambio_unidades": resumen["w_cambio"] if c.tipo == "reasignar" else 0.0,
+                "mejora_unidades": resumen["mejora_unidades"],
+                "umbral_unidades": resumen["umbral_unidades"],
+                "restricciones": [
+                    f"congelado de salida: {self._pv.freeze_horizon_min:.0f} min",
+                    f"cooldown: {self._pv.cooldown_min:.0f} min",
+                    f"maximo de re-pivotes: {self._pv.max_re_pivotes}",
+                    "EXPO inmutable",
+                    f"costo de cambio: {self._pv.costo_cambio_min:.0f} min",
+                ] + ([c.motivo] if c.tipo in ("congelar", "expo_inmutable") else []),
+            })
         return out

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from sim.config import SimConfig
 from sim.data import cargar_datos
@@ -37,6 +37,8 @@ ORDEN_ESCENARIOS = (
 POLITICAS: Dict[str, str] = {
     "greedy": "greedy",
     "rollout": "apps.planner.rollout.policy:RolloutPolicy",
+    "planner": "apps.planner.policy:PlannerPolicy",
+    "cerebro": "cerebro.politica:CerebroPolicy",
 }
 
 _DATOS: Dict[str, Any] = {}
@@ -75,8 +77,15 @@ def predictor_para(datos) -> TablaMedianasPredictor:
 def spec_politica(nombre: str) -> str:
     clave = str(nombre).strip().lower()
     if clave not in POLITICAS:
-        raise ValueError(f"politica desconocida: {nombre!r} (use greedy | rollout)")
+        raise ValueError(f"politica desconocida: {nombre!r} (use {' | '.join(POLITICAS)})")
     return POLITICAS[clave]
+
+
+def _activar_bitacora(policy):
+    """El registro es opt-in del Modo Dios y no interviene en la accion de la politica."""
+    if hasattr(policy, "bitacora") and hasattr(policy, "registrar"):
+        policy.registrar = True
+    return policy
 
 
 def crear_politica_dios(nombre: str, mundo) -> Any:
@@ -84,10 +93,10 @@ def crear_politica_dios(nombre: str, mundo) -> Any:
     reintenta UNA vez a los 60 s (politica de convivencia con los otros frentes)."""
     spec = spec_politica(nombre)
     try:
-        return crear_politica(spec, mundo)
+        return _activar_bitacora(crear_politica(spec, mundo))
     except (ImportError, SyntaxError):
         time.sleep(60)
-        return crear_politica(spec, mundo)
+        return _activar_bitacora(crear_politica(spec, mundo))
 
 
 def eventos_norm(esc: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -129,8 +138,9 @@ def hasta_de(esc: Dict[str, Any], hasta: Any = None, cfg: Optional[SimConfig] = 
 
 def ejecutar(esc: Dict[str, Any], politica: str = "greedy", *, hasta: Any = None,
              snapshots: bool = False, paso: float = 5.0, datos=None, coords=None,
-             eventos_extra: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Corre un escenario completo (o hasta `hasta`). Con snapshots=True captura el visor."""
+             eventos_extra: Optional[List[Dict[str, Any]]] = None,
+             al_snapshot: Optional[Callable[[EngineDios, Dict[str, Any]], None]] = None) -> Dict[str, Any]:
+    """Corre un escenario; `al_snapshot` observa cada marca sin intervenir en el motor."""
     eng = preparar_motor(esc, politica, datos=datos, coords=coords)
     t_fin = min(hasta_de(esc, hasta, eng.cfg), eng.cfg.t_max)
     eventos = eventos_norm(esc)
@@ -172,5 +182,7 @@ def ejecutar(esc: Dict[str, Any], politica: str = "greedy", *, hasta: Any = None
             eng._procesar_hasta(eng.t)
         snaps.append(eng.snapshot())
         snaps_visor.append(eng.snapshot_visor())
+        if al_snapshot is not None:
+            al_snapshot(eng, snaps[-1])
     return {"motor": eng, "snapshots": snaps, "snapshots_visor": snaps_visor,
             "escenario": esc, "politica": politica, "hasta": t_fin}

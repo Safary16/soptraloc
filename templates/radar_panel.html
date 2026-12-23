@@ -18,6 +18,7 @@
 .radar-critical{animation:radar-alarm .75s steps(2,end) infinite!important;box-shadow:0 0 0 4px #ef444455,0 0 16px #ef4444!important}
 @keyframes radar-alarm{50%{opacity:.22}}
 .radar-event{padding:5px 0;border-bottom:1px solid #e5e7eb;font-size:11px}.radar-muted{color:#64748b;font-size:11px}.radar-critical-banner{font-weight:900;color:#b91c1c;font-size:12px;margin:7px 0;animation:radar-alarm 1s steps(2,end) infinite}
+.radar-why{margin-top:10px;border-top:1px solid #cbd5e1;padding-top:8px}.radar-why h4{font-size:13px;color:#772953;margin:3px 0 7px}.radar-why h5{font-size:12px;margin:8px 0 4px}.radar-candidate{padding:6px;margin:4px 0;background:#fff;border:1px solid #dbe2ea;border-radius:5px;font-size:11px}.radar-candidate.elegido{border-left:4px solid #16a34a}.radar-candidate.descartado{border-left:4px solid #cbd5e1}.radar-guards{font-size:11px;line-height:1.5;background:#f1f5f9;padding:7px;border-radius:6px}.radar-decision{padding:6px;margin:4px 0;border-bottom:1px solid #e2e8f0;font-size:11px;cursor:pointer}.radar-decision:hover{background:#f1f5f9}.radar-cost{font-size:11px;margin:5px 0;color:#334155}
 @media(max-width:800px){.radar-sidebar{width:290px;max-width:54vw}.radar-toolbar{gap:5px}.radar-legend{max-width:240px}}
 @media(prefers-reduced-motion:reduce){.radar-critical,.radar-critical-banner{animation:none!important}}
 </style>
@@ -51,6 +52,10 @@
             <div id="radar-services"></div>
             <div class="radar-section-title">Eventos y pivotes</div>
             <div id="radar-events" class="radar-muted">Sin eventos en esta fuente.</div>
+            <div class="radar-section-title">Restricciones del motor</div>
+            <div id="radar-guards" class="radar-guards">Las guardas aparecen con la fuente Simulador.</div>
+            <div class="radar-section-title">Por qué · decisiones</div>
+            <div id="radar-decisions" class="radar-muted">Sin bitácora de decisiones en esta fuente.</div>
         </aside>
         <div class="radar-map-wrap">
             <div id="radar-map"></div>
@@ -157,12 +162,30 @@
     function definitionRows(rows){
         return '<dl>'+rows.filter(row=>row[1]!==null&&row[1]!==undefined&&row[1]!=='').map(row=>'<dt>'+e(row[0])+'</dt><dd>'+e(row[1])+'</dd>').join('')+'</dl>';
     }
+    function whyNumber(value,digits){
+        const n=Number(value);return value!==null&&value!==undefined&&Number.isFinite(n)?n.toFixed(digits===undefined?2:digits):null;
+    }
+    function whyMarkup(d){
+        if(!d) return '<div class="radar-why radar-muted">Este servicio no tiene una decisión registrada en la bitácora todavía.</div>';
+        const candidates=(d.candidatos||[]).map(c=>{
+            const metrics=[['Puntaje',whyNumber(c.puntaje,4)],['P(en ventana)',whyNumber(c.p_ok,4)],['ETA min',whyNumber(c.eta_min,1)],['Posición',c.pos],['Costo plan',whyNumber(c.costo_plan,1)]].filter(x=>x[1]!==null&&x[1]!==undefined);
+            const why=c.elegido?'candidato elegido':(c.por_que_no||c.por_que||'alternativa no elegida');
+            return '<div class="radar-candidate '+(c.elegido?'elegido':'descartado')+'"><b>'+e(c.camion||'sin cambio')+'</b> · '+e(metrics.map(x=>x[0]+' '+x[1]).join(' · ')||'sin métricas')+'<br><span>'+e(why)+'</span></div>';
+        }).join('');
+        const restrictions=(d.restricciones_aplicadas||[]).length?(d.restricciones_aplicadas||[]).map(x=>'<div>• '+e(x)+'</div>').join(''):'<div class="radar-muted">No hay restricciones adicionales anotadas en esta entrada.</div>';
+        const cost=d.costo_cambio||{};
+        const costValue=cost.min===null||cost.min===undefined?'no separado':(Number(cost.min)+' min'+(cost.unidades!==null&&cost.unidades!==undefined?' · '+Number(cost.unidades).toFixed(2)+' unidades objetivo':''));
+        return '<div class="radar-why"><h4>Por qué · '+e(d.accion||'decisión')+'</h4>'+definitionRows([['Fuente',d.fuente],['Momento',d.t_min+' min'],['Motivo',d.motivo],['Ventaja',whyNumber(d.ventaja,4)],['Pesos',d.pesos]])+
+            '<h5>Top-k candidatos</h5>'+(candidates||'<div class="radar-muted">La política no dejó candidatos en esta entrada.</div>')+
+            '<h5>Costo de cambio</h5><div class="radar-cost"><b>'+e(costValue)+'</b><br>'+e(cost.motivo||'sin detalle')+'</div>'+
+            '<h5>Restricciones aplicadas</h5>'+restrictions+'</div>';
+    }
     function showService(s){
         document.getElementById('radar-detail').innerHTML='<b>'+(s.critico?'🔥 CRÍTICO · ':'')+'Servicio '+e(s.id)+'</b>'+definitionRows([
             ['Destino',s.destino],['Estado',s.estado],['Riesgo',s.riesgo_color+' · '+(s.riesgo&&s.riesgo.motivo)],
             ['Camión',s.camion],['Conductor',s.conductor],['Patente',s.patente],['Ventana',s.ventana_iso?s.ventana_iso.join(' → '):(s.ventana||[]).join('–')+' min'],
             ['ETA',s.eta_timestamp||s.eta_min],['EXPO',s.expo?'Sí':'No'],['En falla',s.en_falla?'Sí':'No']
-        ]);
+        ])+whyMarkup(s.por_que);
     }
     function showTruck(t){
         const service=radarState.servicios.find(s=>String(s.id)===String(t.servicio));
@@ -202,9 +225,29 @@
         const items=events.concat(pivots);
         document.getElementById('radar-events').innerHTML=items.length?items.map(x=>'<div class="radar-event">'+e(x)+'</div>').join(''):'Sin eventos en esta fuente.';
     }
+    function renderGuards(){
+        const g=radarState.restricciones;
+        if(!g){document.getElementById('radar-guards').textContent='Las guardas aparecen con la fuente Simulador.';return;}
+        const freeze=g.congelado_45_min||{};
+        const rows=[
+            'EXPO: no se mueve',
+            'Congelado: '+(freeze.aplica_en_esta_politica?(freeze.min+' min ('+(freeze.fuente||'autopivot')+')'):'no es una guarda separada de esta política'),
+            'Cooldown: '+(g.cooldown_min??'—')+' min',
+            'Máximo de re-pivotes: '+(g.max_re_pivotes??'—'),
+            'Anti-loop A→B→A: activo',
+            'Costo de cambio: '+(g.costo_cambio_min===null||g.costo_cambio_min===undefined?'declarado por cada política/decisión':g.costo_cambio_min+' min')
+        ];
+        document.getElementById('radar-guards').innerHTML=rows.map(x=>'<div>• '+e(x)+'</div>').join('');
+    }
+    function renderDecisionChoices(){
+        const decisions=radarState.decisiones||[];
+        const target=document.getElementById('radar-decisions');
+        target.innerHTML=decisions.length?decisions.slice(-30).reverse().map(d=>'<div class="radar-decision" data-decision-service="'+escAttr(d.servicio)+'"><b>t='+e(d.t_min)+' · '+e(d.accion)+' · '+e(d.servicio)+'</b><br>'+e((d.elegido&&d.elegido.camion)||'sin cambio')+' · '+e(d.motivo||'')+'</div>').join(''):'Sin bitácora de decisiones en esta fuente.';
+        target.querySelectorAll('[data-decision-service]').forEach(el=>el.addEventListener('click',function(){const s=radarState.servicios.find(x=>String(x.id)===String(el.dataset.decisionService));if(s)showService(s);}));
+    }
     function renderRadar(){
         if(!radarState) return;
-        renderSummary();renderEvents();
+        renderSummary();renderEvents();renderGuards();renderDecisionChoices();
         const services=filteredServices(),trucks=filteredTrucks(services);
         const rank={rojo:0,ambar:1,verde:2};
         services.sort((a,b)=>(Number(b.critico)-Number(a.critico))||((rank[a.riesgo_color]??3)-(rank[b.riesgo_color]??3)));

@@ -134,6 +134,38 @@ class RadarStateTests(TestCase):
         self.assertEqual(data["eventos"], SIMULATOR_STATE["eventos"])
         self.assertEqual(data["pivotes"], SIMULATOR_STATE["pivotes"])
 
+    def test_fuente_archivo_expone_por_que_top_k_costo_y_guardas(self):
+        decision = {
+            "secuencia": 4, "t_min": 860, "accion": "mover", "servicio": "S012",
+            "fuente": "cerebro",
+            "elegido": {"camion": "C03", "puntaje": 1.4, "elegido": True},
+            "candidatos": [
+                {"camion": "C03", "puntaje": 1.4, "elegido": True},
+                {"camion": "C07", "puntaje": 0.9, "elegido": False,
+                 "por_que_no": "puntaje menor que el elegido"},
+            ],
+            "por_que_no_otros": ["puntaje menor que el elegido"],
+            "motivo": "mejor evidencia aprendida",
+            "costo_cambio": {"min": None, "motivo": "incluido en el puntaje"},
+            "restricciones_aplicadas": ["cooldown de 15 min", "maximo 2 re-pivotes"],
+        }
+        payload = dict(SIMULATOR_STATE)
+        payload["decisiones"] = [decision]
+        payload["restricciones"] = {
+            "expo_inmutable": True, "cooldown_min": 15.0, "max_re_pivotes": 2,
+            "congelado_45_min": {"min": 45.0, "aplica_en_esta_politica": True},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.private_file(directory, "estado.json", payload)
+            with patch.dict(os.environ, {"SOPTRALOC_RADAR_ESTADO_JSON": path}, clear=False):
+                response = self.radar_get("?fuente=archivo")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["decisiones"], [decision])
+        self.assertEqual(data["servicios"][0]["por_que"], decision)
+        self.assertEqual(len(data["servicios"][0]["por_que"]["candidatos"]), 2)
+        self.assertEqual(data["restricciones"]["congelado_45_min"]["min"], 45.0)
+
     def test_fuente_archivo_sin_configurar_falla_de_forma_controlada(self):
         with patch.dict(os.environ, {"SOPTRALOC_RADAR_READ_TOKEN": RADAR_TEST_TOKEN}, clear=True):
             response = self.radar_get("?fuente=archivo")

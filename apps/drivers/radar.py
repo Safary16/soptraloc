@@ -373,6 +373,19 @@ def _file_state(payload):
     pivots = payload.get("pivotes", [])
     if not isinstance(events, list) or not isinstance(pivots, list):
         raise RadarSourceError("Eventos y pivotes deben ser listas")
+    decisions = payload.get("decisiones", [])
+    restrictions = payload.get("restricciones", {})
+    if not isinstance(decisions, list) or not all(isinstance(item, dict) for item in decisions):
+        raise RadarSourceError("Las explicaciones de decisiones deben ser una lista de objetos")
+    if not isinstance(restrictions, dict):
+        raise RadarSourceError("Las restricciones del simulador deben ser un objeto")
+    latest_by_service = {}
+    for decision in decisions:
+        service_id = decision.get("servicio")
+        if service_id is not None:
+            latest_by_service[str(service_id)] = decision
+    for service in services:
+        service["por_que"] = latest_by_service.get(service["id"])
     return {
         "fuente": "archivo",
         "t_min": t_min,
@@ -381,6 +394,8 @@ def _file_state(payload):
         "servicios": services,
         "eventos": events,
         "pivotes": pivots,
+        "decisiones": decisions,
+        "restricciones": restrictions,
     }
 
 
