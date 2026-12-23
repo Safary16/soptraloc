@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 
 import cerebro.politica as cp
-from cerebro.entrenar import _fuera_del_repo, _rangos_centrados
+from cerebro.entrenar import _fuera_del_repo, _rangos_centrados, aptitud_dia
 from sim import anon_bridge
 from sim.config import SimConfig
 from sim.engine import Engine
@@ -310,6 +310,12 @@ def test_enchufe_del_evaluador(datos_sinteticos, pred, tmp_path, monkeypatch):
 def test_entrenador_no_escribe_dentro_del_repo():
     with pytest.raises(SystemExit):
         _fuera_del_repo(Path(anon_bridge.REPO_ROOT) / "cerebro" / "salida")
+
+
+def test_recompensa_por_defecto_es_la_mision_pura():
+    m = {"n_en_ventana": 20.0, "atraso_medio_min": 30.0, "n_llegadas": 24.0}
+    assert aptitud_dia(m) == 20.0  # lambda 0: solo servicios en ventana original
+    assert aptitud_dia(m, 0.5) == pytest.approx(20.0 - 0.5 * 12.0)  # 30 min x 24 llegadas = 12 h
 
 
 def test_rangos_centrados_con_empates():

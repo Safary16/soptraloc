@@ -59,10 +59,21 @@ def _jugar(tarea: Tuple[str, Optional[np.ndarray], Tuple[int, str, int]]) -> Tup
     return etiqueta, i, {
         "n_en_ventana": float(m["n_en_ventana"]),
         "n_servicios": float(m["n_servicios"]),
+        "n_llegadas": float(m.get("n_llegadas") or 0.0),
         "atraso_medio_min": float(m.get("atraso_medio_min") or 0.0),
         "n_pivotes": float(m.get("n_pivotes") or 0.0),
         "n_asig_manual": float(m.get("n_asig_manual") or 0.0),
     }
+
+
+def aptitud_dia(m: Dict[str, float], lambda_atraso: float = 0.0) -> float:
+    """Recompensa de UN dia. Con `lambda_atraso=0` es la mision pura: servicios en ventana original.
+
+    Con `lambda_atraso>0` (EXPERIMENTO, no es la recompensa vigente) resta `lambda` por cada HORA de
+    atraso total del dia (suma de `max(0, llegada - fin de ventana original)` sobre las llegadas).
+    """
+    horas_atraso = m["atraso_medio_min"] * m["n_llegadas"] / 60.0
+    return m["n_en_ventana"] - lambda_atraso * horas_atraso
 
 
 def _rangos_centrados(x: np.ndarray) -> np.ndarray:
@@ -159,6 +170,7 @@ def entrenar(a: argparse.Namespace) -> int:
         "semilla_entreno": a.semilla_entreno, "semilla_val": a.semilla_val, "dias_val": a.dias_val,
         "theta0_sha16": huella(theta0), "inicio": a.inicio or "prior()",
         "dims_exploradas": int(mascara.sum()),
+        "lambda_atraso": a.lambda_atraso,
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     os.chmod(out / "meta.json", 0o600)
@@ -174,7 +186,7 @@ def entrenar(a: argparse.Namespace) -> int:
 
         if val_greedy is None:
             r = jugar_lote([("greedy", None, it) for it in plan_val])
-            val_greedy = sum(m["n_en_ventana"] for m in r["greedy"].values())
+            val_greedy = sum(aptitud_dia(m, a.lambda_atraso) for m in r["greedy"].values())
             print(f"[cerebro] validacion: greedy = {val_greedy:.0f} en ventana en {a.dias_val} dias", flush=True)
 
         for gen in range(gen0, a.generaciones):
@@ -192,7 +204,7 @@ def entrenar(a: argparse.Namespace) -> int:
             r = jugar_lote(tareas)
 
             def apt(et: str) -> float:
-                return float(sum(m["n_en_ventana"] for m in r[et].values()))
+                return float(sum(aptitud_dia(m, a.lambda_atraso) for m in r[et].values()))
 
             mas = np.array([apt(f"+{k}") for k in range(a.pares)])
             menos = np.array([apt(f"-{k}") for k in range(a.pares)])
@@ -219,7 +231,7 @@ def entrenar(a: argparse.Namespace) -> int:
 
             if (gen + 1) % a.val_cada == 0 or gen + 1 == a.generaciones:
                 rv = jugar_lote([("val", theta, it) for it in plan_val])
-                val = float(sum(m["n_en_ventana"] for m in rv["val"].values()))
+                val = float(sum(aptitud_dia(m, a.lambda_atraso) for m in rv["val"].values()))
                 fila["val"] = val
                 fila["val_greedy"] = val_greedy
                 if mejor["val"] is None or val > mejor["val"]:
@@ -262,6 +274,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--reanudar", action="store_true")
     ap.add_argument("--solo-lineal", action="store_true",
                     help="explorar solo el salto lineal + sesgo (la capa oculta queda fija)")
+    ap.add_argument("--lambda-atraso", type=float, default=0.0,
+                    help="EXPERIMENTO: resta lambda por hora de atraso total del dia (0 = mision pura, vigente)")
     a = ap.parse_args(argv)
     return entrenar(a)
 
