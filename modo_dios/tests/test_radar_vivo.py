@@ -87,6 +87,22 @@ def test_formato_bitacora_cerebro_se_expone_sin_recalcular(datos_sint):
     assert decision["costo_cambio"]["min"] == 0.0
 
 
+def test_descarte_con_puntajes_empatados_por_redondeo_no_inventa_diferencia(datos_sint):
+    cfg = SimConfig()
+    mundo = renombrar_camiones(generar_mundo(datos_sint, 3, "normal", cfg))
+    eng = EngineDios(mundo, GreedyBaselinePolicy(), TablaMedianasPredictor(datos_sint), cfg=cfg)
+    sid = eng._principales()[0].id
+    eng.policy = SimpleNamespace(nombre="cerebro-demo", bitacora=[{
+        "t": 300, "accion": "asignar", "servicio": sid,
+        "elegido": {"camion": "C02", "puntaje": 0.9935},
+        "alternativas": [{"camion": "C01", "puntaje": 0.9935}],
+        "pesos": "0123456789abcdef",
+    }])
+    decision = enriquecer_snapshot(eng.snapshot(), eng)["decisiones"][0]
+    assert "no supera al elegido" in decision["por_que_no_otros"][0]
+    assert "0.0000" not in decision["por_que_no_otros"][0]
+
+
 def test_estado_vivo_rechaza_repo():
     with pytest.raises(ValueError, match="dentro del repo"):
         EscritorRadar(REPO_ROOT / "estado_no_permitido.json")

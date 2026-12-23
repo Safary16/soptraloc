@@ -34,6 +34,9 @@ class SimConfig:
     max_re_pivotes: int = 2          # tope de pivotes por servicio (anti-loop A->B->A)
     modo_pivote: str = "active"      # 'active' aplica | 'shadow' sugiere sin aplicar | 'off'
     max_reprogramar_min: float = 180.0   # desplazamiento maximo de ventana al reprogramar (imp)
+    # Contrato del enchufe CerebroPolicy (1 h tarde = rechazado, regla existente del modulo demo).
+    # Greedy, plan nominal, rollout y CP-SAT no leen este campo: no cambia sus decisiones.
+    umbral_rechazo_min: float = 60.0
     # Limites duros opcionales por nodo anonimo/local (sin nombres de clientes).
     ventana_fin_max_por_destino: Dict[str, float] = field(default_factory=dict)
 

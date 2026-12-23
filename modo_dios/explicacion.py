@@ -23,10 +23,14 @@ def _por_que_no(elegido: Dict[str, Any], alternativa: Dict[str, Any], accion: st
     camion = alternativa.get("camion", "alternativa")
     q0, q1 = _numero(elegido.get("puntaje")), _numero(alternativa.get("puntaje"))
     if q0 is not None and q1 is not None:
-        return f"{camion}: puntaje {q1:.4f} < {q0:.4f} del elegido (delta {q0 - q1:.4f})"
+        if q1 < q0:
+            return f"{camion}: puntaje {q1:.4f} < {q0:.4f} del elegido (delta {q0 - q1:.4f})"
+        return f"{camion}: no supera al elegido; el puntaje redondeado es {q1:.4f} vs {q0:.4f}"
     eta0, eta1 = _numero(elegido.get("eta_min")), _numero(alternativa.get("eta_min"))
     p0, p1 = _numero(elegido.get("p_ok")), _numero(alternativa.get("p_ok"))
     if accion == "asignar" and eta0 is not None and eta1 is not None:
+        if eta1 == eta0:
+            return f"{camion}: misma ETA {eta1:.1f} min; greedy desempata por id de camion"
         return f"{camion}: ETA {eta1:.1f} min vs {eta0:.1f} min del elegido (+{eta1 - eta0:.1f} min)"
     if accion == "mover" and p0 is not None and p1 is not None:
         return f"{camion}: P(en ventana) {p1:.4f} vs {p0:.4f} del elegido"
@@ -36,6 +40,7 @@ def _por_que_no(elegido: Dict[str, Any], alternativa: Dict[str, Any], accion: st
 
 
 def _costo_cambio(crudo: Dict[str, Any], accion: str, es_cerebro: bool) -> Dict[str, Any]:
+    declarado = "costo_cambio_min" in crudo
     if "costo_cambio_min" in crudo:
         minutos = crudo.get("costo_cambio_min")
     elif accion == "asignar":
@@ -44,7 +49,9 @@ def _costo_cambio(crudo: Dict[str, Any], accion: str, es_cerebro: bool) -> Dict[
         minutos = None
     motivo = crudo.get("costo_cambio_motivo")
     if not motivo:
-        if es_cerebro and minutos is None:
+        if not declarado and accion == "asignar":
+            motivo = "asignacion inicial: no hay camion previo que reemplazar"
+        elif es_cerebro and minutos is None:
             motivo = "sin costo temporal separado: la politica aprendida compara puntaje y ventaja"
         elif minutos is None:
             motivo = "la politica no declara un costo temporal fijo para esta decision"
