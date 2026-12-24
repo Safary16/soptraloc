@@ -89,15 +89,23 @@ def escanear_escrituras_externas(fuente: str) -> list[str]:
                 if _tokens_fuente(texto):
                     fuentes.add(destino.id)
 
-    def destino_es_fuente(nodo: ast.Call) -> bool:
+    padres = {
+        hijo: padre for padre in ast.walk(arbol) for hijo in ast.iter_child_nodes(padre)
+    }
+
+    def escritura_interna_permitida(nodo: ast.Call) -> bool:
+        """Única excepción preexistente: el cliente del OpenClaw propio, no una fuente."""
         argumento = nodo.args[0] if nodo.args else next(
             (keyword.value for keyword in nodo.keywords if keyword.arg == "url"), None
         )
-        if argumento is None:
-            return False
-        return _tokens_fuente(ast.dump(argumento, include_attributes=False)) or (
-            isinstance(argumento, ast.Name) and argumento.id in fuentes
-        )
+        if argumento is not None and "openclaw" in ast.dump(argumento, include_attributes=False).lower():
+            return True
+        actual: ast.AST | None = nodo
+        while actual is not None:
+            if isinstance(actual, ast.ClassDef) and actual.name == "OpenClawService":
+                return True
+            actual = padres.get(actual)
+        return False
 
     hallazgos: list[str] = []
     for nodo in ast.walk(arbol):
@@ -115,7 +123,7 @@ def escanear_escrituras_externas(fuente: str) -> list[str]:
             receptor = completo
             raiz_receptor = ""
         externo = _tokens_fuente(receptor) or bool(raiz_receptor and raiz_receptor in fuentes)
-        if metodo in _VERBOS_HTTP and cliente_http and (externo or destino_es_fuente(nodo)):
+        if metodo in _VERBOS_HTTP and cliente_http and not escritura_interna_permitida(nodo):
             hallazgos.append(f"línea {nodo.lineno}: HTTP de escritura {receptor}.{metodo}")
         if isinstance(nodo.func, ast.Attribute) and metodo in _VERBOS_FUENTE and externo:
             hallazgos.append(f"línea {nodo.lineno}: fuente mutable {receptor}.{metodo}")
@@ -138,6 +146,7 @@ class FuentesExternasSoloLecturaTests(SimpleTestCase):
             "from httpx import put\nput('https://drive.invalid/planilla')",
             "import requests\ns = requests.Session()\ns.delete('https://tms.invalid/1')",
             "import os, requests\nu = os.getenv('DRIVETECH_URL')\nrequests.post(u, data={})",
+            "import requests\nurl = input()\nrequests.post(url, data={})",
             "planilla_mes.save('origen.xlsx')",
             "from googleapiclient.discovery import build\nsvc = build('drive', 'v3')\nsvc.files().update(fileId='x')",
         )
