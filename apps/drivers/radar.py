@@ -304,6 +304,11 @@ def _file_state(payload):
         state = str(raw.get("estado", "libre"))
         if state not in CAMION_STATES:
             raise RadarSourceError("Estado de camión no reconocido")
+        if raw.get("lat") is None or raw.get("lng") is None:
+            raise RadarSourceError(
+                "camion sin coordenadas (lat/lng): exporta el estado con "
+                "SOPTRALOC_SIM_COORDS apuntando al CSV de nodos"
+            )
         trucks.append({
             "id": str(raw["id"]),
             "lat": _float(raw.get("lat"), "lat", minimum=-90, maximum=90),

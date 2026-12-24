@@ -13,6 +13,7 @@ from django.utils import timezone
 from apps.cds.models import CD
 from apps.containers.models import Container
 from apps.programaciones.models import Programacion
+from apps.drivers.radar import RadarSourceError, _file_state
 
 from .models import Driver, DriverLocation
 
@@ -165,6 +166,18 @@ class RadarStateTests(TestCase):
         self.assertEqual(data["servicios"][0]["por_que"], decision)
         self.assertEqual(len(data["servicios"][0]["por_que"]["candidatos"]), 2)
         self.assertEqual(data["restricciones"]["congelado_45_min"]["min"], 45.0)
+
+    def test_fuente_archivo_sin_coordenadas_da_pista_de_sim_coords(self):
+        """A1 (review_fondo_2412): sin SOPTRALOC_SIM_COORDS el exportador manda lat/lng null y el
+        lector exige numericas. El error debe orientar la variable, sin revelar rutas privadas."""
+        payload = {
+            "t_min": 0,
+            "camiones": [{"id": "T1", "lat": None, "lng": None, "estado": "libre"}],
+            "servicios": [],
+        }
+        with self.assertRaises(RadarSourceError) as ctx:
+            _file_state(payload)
+        self.assertIn("SOPTRALOC_SIM_COORDS", str(ctx.exception))
 
     def test_fuente_archivo_sin_configurar_falla_de_forma_controlada(self):
         with patch.dict(os.environ, {"SOPTRALOC_RADAR_READ_TOKEN": RADAR_TEST_TOKEN}, clear=True):
