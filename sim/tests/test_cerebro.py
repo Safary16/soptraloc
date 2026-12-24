@@ -19,6 +19,7 @@ import inspect
 import json
 import os
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,7 @@ from cerebro.entrenar import _fuera_del_repo, _rangos_centrados, aptitud_dia
 from sim import anon_bridge
 from sim.config import SimConfig
 from sim.engine import Engine
+from sim.interfaces import Alerta, Estado
 from sim.planning import Proy, cola_de, estado_libre, p_ok, proyectar_cola
 from sim.policies import GreedyBaselinePolicy, crear_politica
 from sim.predictors import TablaMedianasPredictor
@@ -433,8 +435,11 @@ def _valor_cola(tent, cid, cola):
 
 def test_repivot_el_prior_puntua_el_cambio_de_valor_esperado_del_sistema(datos_sinteticos, pred, monkeypatch):
     """H1 (review v2): con el prior, puntaje(mover) - puntaje(quedarse) == cambio del valor esperado de la
-    mision en las DOS colas tocadas, recalculado desde cero. Cubre el signo de `ganancia_origen_perdida`
-    y las bases de la cola tentativa a lo largo de una llamada con varios movimientos."""
+    mision en las DOS colas tocadas, recalculado desde cero sobre movimientos del juego real. La cobertura
+    de `ganancia_origen_perdida` y `ganancia_origen_cita` no depende de la demografia del mundo: una cola
+    sintetica [mover, siguiente], con predictor fijo y la cita de `siguiente` entre sus ETA con/sin `mover`,
+    garantiza que sacar el primero adelanta al segundo. La sonda ejercita `repivot` y la misma igualdad,
+    sin pasar por `Engine`; no pretende probar que el juego produzca esos regimenes espontaneamente."""
     tents = []
 
     class _TentEspia(cp._Tentativo):
@@ -484,8 +489,58 @@ def test_repivot_el_prior_puntua_el_cambio_de_valor_esperado_del_sistema(datos_s
     for k, estrato in enumerate(("extremo", "cisne_negro", "extremo", "cisne_negro")):
         correr(datos_sinteticos, cp.CerebroPrior(), estrato, 7970 + k, predictor=pred)
     assert stats["pares"] > 20, f"pocos movimientos verificados: {stats}"
-    assert stats["con_alivio"] > 0, f"ningun movimiento con alivio de perdida en la cola origen: {stats}"
-    assert stats["con_cita"] > 0, f"ningun movimiento que cambie llegadas a la hora en la cola origen: {stats}"
+
+    # Cobertura por construccion: dos camiones ocupados y una cola origen [mover, siguiente].
+    # Las vistas conservan la estructura de Estado/Cola que consume la politica, pero los tiempos
+    # son fijos: este caso es deliberadamente independiente de las corridas anteriores.
+    base = next(t for t in tents if len(t.cam) >= 2 and t.estado.servicios)
+    molde = base.estado.servicios[0]
+    cam0, cam1 = [base.cam[cid] for cid in sorted(base.cam)[:2]]
+    ahora = float(base.estado.ahora)
+
+    class _PredFijo:
+        def predict_dist(self, features):
+            return 30.0, 5.0
+
+    def _servicio(sid, estado_s, camion, cita):
+        return replace(molde, id=sid, tipo_mov="imp", creado_t=ahora - 60.0, ready_t=ahora,
+                       ventana=(cita, cita + 6000.0), ventana_original=(cita, cita + 6000.0),
+                       estado=estado_s, camion=camion, re_pivotes=0, ultimo_pivote_t=None,
+                       camiones_previos=(), reprogramado=False, pendiente_desde=None, llegada_cd=None)
+
+    act0 = _servicio("H1-ACT-ORIGEN", "en_curso", cam0.id, ahora - 1000.0)
+    act1 = _servicio("H1-ACT-DESTINO", "en_curso", cam1.id, ahora - 1000.0)
+    mover = _servicio("H1-MOVER", "asignado", cam0.id, ahora - 1000.0)
+    siguiente = _servicio("H1-SIGUIENTE", "asignado", cam0.id, ahora)
+    origen = replace(cam0, ubicacion=act0.retorno, estado="en_servicio", en_falla=False, falla_desde=None,
+                     servicio_actual=act0.id, fase="dwell_R", fase_inicio=ahora,
+                     fase_origen=act0.retorno, fase_destino=act0.retorno, cola=(mover.id, siguiente.id))
+    destino = replace(cam1, ubicacion=act1.retorno, estado="en_servicio", en_falla=False, falla_desde=None,
+                      servicio_actual=act1.id, fase="dwell_R", fase_inicio=ahora,
+                      fase_origen=act1.retorno, fase_destino=act1.retorno, cola=())
+
+    def _estado(sig):
+        return Estado(ahora=ahora, dow=base.estado.dow, camiones=(origen, destino),
+                      servicios=(act0, act1, mover, sig), cfg=base.estado.cfg, predictor=_PredFijo())
+
+    e0 = _estado(siguiente)
+    c0 = e0.camion(origen.id)
+    libre0 = estado_libre(e0, c0)
+    eta_con = cp._proyectar_desde(e0, c0, libre0, [mover, siguiente])[-1].eta_cd
+    eta_sin = cp._proyectar_desde(e0, c0, libre0, [siguiente])[0].eta_cd
+    assert eta_sin < eta_con, "el fixture no construyo una cola origen con demora retirable"
+    siguiente = _servicio(siguiente.id, "asignado", origen.id, (eta_con + eta_sin) / 2.0)
+    estado = _estado(siguiente)
+    antes_construido = dict(stats)
+    alerta = Alerta(servicio_id=mover.id, camion_id=origen.id, eta_cd_min=eta_con,
+                    ventana_fin=mover.ventana[1], delta_min=0.0, p_ok=1.0, sigma_min=5.0,
+                    severidad="media", pivotable=True, bloqueo=None, re_pivotes=0)
+    cp.CerebroPrior().repivot(estado, [alerta])
+    assert stats["pares"] > antes_construido["pares"], "la sonda determinista no genero comparaciones"
+    assert stats["con_alivio"] > antes_construido["con_alivio"], (
+        f"la sonda no produjo alivio de perdida en la cola origen: {stats}")
+    assert stats["con_cita"] > antes_construido["con_cita"], (
+        f"la sonda no cambio llegadas a la hora en la cola origen: {stats}")
 
 
 def test_bases_de_la_cola_tentativa_se_refrescan_tras_poner_y_sacar(datos_sinteticos, pred):
