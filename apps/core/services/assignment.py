@@ -1,3 +1,4 @@
+import copy
 from decimal import Decimal
 from datetime import timedelta
 import logging
@@ -183,8 +184,19 @@ class AssignmentService:
         }
 
     @classmethod
-    def obtener_conductores_disponibles_con_score(cls, programacion: Programacion):
+    def obtener_conductores_disponibles_con_score(
+        cls, programacion: Programacion, *, usar_posicion_almacenada: bool = True,
+        ids_posicion_replica=None,
+    ):
+        """Evalúa disponibles; caliente puede excluir posiciones sin procedencia certificada.
+
+        Con ``usar_posicion_almacenada=False`` los cálculos reciben copias superficiales sin
+        ``ultima_posicion_lat/lng``, salvo para ids incluidos en ``ids_posicion_replica``.
+        Así el worker usa exclusivamente GPS de flota validado por su semilla y no depende
+        de una app del chofer ni modifica las coordenadas previas. El default conserva la web.
+        """
         drivers = list(Driver.objects.filter(activo=True, presente=True))
+        ids_posicion_replica = set(ids_posicion_replica or ())
         if not drivers:
             return []
 
@@ -194,7 +206,14 @@ class AssignmentService:
 
         resultados = []
         for driver in drivers:
-            score_data = cls.calcular_score_total(driver, programacion, _similar_cases_cache=similar_cases)
+            driver_evaluado = driver
+            if not usar_posicion_almacenada and driver.pk not in ids_posicion_replica:
+                driver_evaluado = copy.copy(driver)
+                driver_evaluado.ultima_posicion_lat = None
+                driver_evaluado.ultima_posicion_lng = None
+            score_data = cls.calcular_score_total(
+                driver_evaluado, programacion, _similar_cases_cache=similar_cases
+            )
             resultados.append({
                 'driver': driver,
                 'score': score_data['score_total'],
@@ -289,14 +308,23 @@ class AssignmentService:
         )
 
     @classmethod
-    def asignar_mejor_conductor(cls, programacion: Programacion, usuario=None):
+    def asignar_mejor_conductor(
+        cls, programacion: Programacion, usuario=None, *, usar_posicion_almacenada: bool = True,
+        ids_posicion_replica=None,
+    ):
         if programacion.driver:
             return {
                 'success': False,
                 'error': f'La programación ya tiene conductor asignado: {programacion.driver.nombre}'
             }
 
-        conductores = cls.obtener_conductores_disponibles_con_score(programacion)
+        if usar_posicion_almacenada:
+            conductores = cls.obtener_conductores_disponibles_con_score(programacion)
+        else:
+            conductores = cls.obtener_conductores_disponibles_con_score(
+                programacion, usar_posicion_almacenada=False,
+                ids_posicion_replica=ids_posicion_replica,
+            )
         if not conductores:
             return {'success': False, 'error': 'No hay conductores disponibles'}
 
