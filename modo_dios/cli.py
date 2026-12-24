@@ -14,6 +14,7 @@ REPL (`python -m modo_dios`):
 
 Batch:
     python -m modo_dios --escenario X --politica rollout --hasta 18:00 --visor
+    python -m modo_dios --escenario X --politica greedy --radar-estado <RUTA_PRIVADA>/estado.json
     python -m modo_dios --examen
 """
 
@@ -33,10 +34,12 @@ from .escenarios import (
     eventos_norm,
     listar_escenarios,
     preparar_motor,
+    spec_politica,
 )
 from .estado import asegurar_directorio, directorio_trabajo, exportar_snapshots
 from .examen import correr_examen, formatear_tarjeta
 from .motor import fmt_hora, parse_hora
+from .radar import EscritorRadar
 from .visor import escribir_visor
 
 
@@ -100,8 +103,7 @@ class Sesion:
     def cambiar_politica(self, nueva: str) -> str:
         if self.esc is None:
             raise RuntimeError("primero cargue un escenario")
-        if nueva not in ("greedy", "rollout"):
-            raise ValueError("politica invalida (greedy | rollout)")
+        spec_politica(nueva)
         t_now = self.motor.t if self.motor is not None else self.motor_inicio()
         eng = preparar_motor(self.esc, nueva, datos=datos_cache())
         for ev in self._todos_eventos(t_now):
@@ -194,7 +196,7 @@ def procesar_comando(linea: str, ses: Sesion) -> Optional[str]:
         return "__SALIR__"
     if cmd in ("ayuda", "help", "?"):
         return (
-            "comandos: escenarios | escenario <nombre> | politica greedy|rollout | hasta HH:MM | "
+            "comandos: escenarios | escenario <nombre> | politica greedy|rollout|planner|cerebro | hasta HH:MM | "
             "avanza N | falla C07 120 | atasco NODO 40 | urgente DEST VENTANA | estado | criticos | "
             "pivotes | examen | visor | salir\n"
             "extra: no_show C07 | huelga C07 C08 | corte 120 0.6 | cierre NODO 60"
@@ -305,9 +307,11 @@ def _batch(args: argparse.Namespace) -> int:
         return 2
     esc = cargar_escenario(args.escenario)
     politica = args.politica
-    necesita_snaps = bool(args.visor or args.exportar_estado)
+    escritor_radar = EscritorRadar(args.radar_estado) if args.radar_estado else None
+    necesita_snaps = bool(args.visor or args.exportar_estado or escritor_radar)
     res = ejecutar(esc, politica, hasta=args.hasta, snapshots=necesita_snaps,
-                   paso=args.paso, datos=datos)
+                   paso=args.paso, datos=datos,
+                   al_snapshot=escritor_radar.publicar if escritor_radar else None)
     motor = res["motor"]
     m = motor.metricas()
     pct = "—" if m["pct_en_ventana"] is None else f"{m['pct_en_ventana']:.1f}%"
@@ -324,16 +328,20 @@ def _batch(args: argparse.Namespace) -> int:
         dir_estado = out_dir / f"estado_{args.escenario}_{politica}"
         rutas = exportar_snapshots(res["snapshots"], dir_estado)
         print(f"estado: {len(rutas)} snapshots en {dir_estado}")
+    if escritor_radar:
+        print(f"radar: {escritor_radar.publicaciones} publicaciones en {escritor_radar.ruta}")
     return 0
 
 
 def construir_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m modo_dios", description="MODO DIOS: simulador de torre de control")
     p.add_argument("--escenario", help="escenario a correr en modo batch")
-    p.add_argument("--politica", default="greedy", choices=("greedy", "rollout"))
+    p.add_argument("--politica", default="greedy", choices=("greedy", "rollout", "planner", "cerebro"))
     p.add_argument("--hasta", default=None, help="hora de cierre HH:MM (default: la del escenario)")
     p.add_argument("--visor", action="store_true", help="genera visor HTML en el directorio privado")
     p.add_argument("--exportar-estado", action="store_true", help="exporta un JSON por snapshot")
+    p.add_argument("--radar-estado", default=None,
+                   help="publica atomicamente el estado actual en este JSON privado para el RADAR")
     p.add_argument("--paso", type=float, default=5.0, help="paso de snapshots en minutos (default 5)")
     p.add_argument("--examen", action="store_true", help="corre el examen de los 5 escenarios")
     p.add_argument("--examen-out", default=None, help="ruta del JSON del examen")
@@ -344,7 +352,7 @@ def construir_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = construir_parser()
     args = parser.parse_args(argv)
-    batch = (args.examen or args.escenario or args.visor or args.exportar_estado)
+    batch = (args.examen or args.escenario or args.visor or args.exportar_estado or args.radar_estado)
     if batch:
         return _batch(args)
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None

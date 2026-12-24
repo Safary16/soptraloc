@@ -94,14 +94,14 @@ class DriverViewSet(viewsets.ModelViewSet):
         """Lecturas operativas publicas; PII de conductores y mutaciones, restringidos.
 
         `active_locations` entrega nombre + patente + posicion, asi que deja de
-        ser publica (condicion de Seba, 20-12-2026). `list` y `verify_patente`
-        siguen abiertos: `verify_patente` es el ingreso de la app nativa del
-        conductor. Queda pendiente de decision del dueno cerrar `list`
-        (serializador con RUT y telefono) y los analizos de `apps/core`.
+        ser publica (condicion de Seba, 20-12-2026). `list` entrega RUT + telefono
+        => tambien va con `LeePII` (misma regla dura de PII cerrada por defecto,
+        review_fondo_2412 A2). `verify_patente` queda abierto a proposito: es el
+        ingreso de la app nativa del conductor (riesgo aceptado registrado).
         """
-        if self.action in {'list', 'verify_patente'}:
+        if self.action == 'verify_patente':
             classes = [AllowAny]
-        elif self.action == 'active_locations':
+        elif self.action in {'list', 'active_locations'}:
             classes = [LeePII]
         elif self.action in {
             'create', 'update', 'partial_update', 'destroy', 'import_excel',

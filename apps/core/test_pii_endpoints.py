@@ -16,6 +16,7 @@ from django.test import TestCase
 URLS_CERRADAS = [
     "/api/radar/estado/?fuente=db",
     "/api/drivers/active_locations/",
+    "/api/drivers/",
 ]
 
 TOKEN_PRUEBA = "token" + "-de-prueba-pii"
