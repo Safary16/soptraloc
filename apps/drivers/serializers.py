@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from apps.core.anon_read import puede_ver_pii, seudonimo
 from .models import Driver, DriverLocation
 from .access import asegurar_acceso
 
@@ -28,6 +29,18 @@ class DriverSerializer(serializers.ModelSerializer):
             'created_at', 'updated_at'
         ]
         read_only_fields = ['created_at', 'updated_at', 'esta_disponible']
+
+    # Lectura anonima: identidad seudonimizada, metricas intactas. Sin request
+    # disponible se mascara igual (fail-closed). La escritura NO pasa por aqui.
+    def to_representation(self, instancia):
+        datos = super().to_representation(instancia)
+        peticion = self.context.get("request")
+        if peticion is not None and puede_ver_pii(peticion):
+            return datos
+        for campo in ("nombre", "rut", "telefono", "patente"):
+            if campo in datos:
+                datos[campo] = seudonimo(campo, datos.get(campo))
+        return datos
 
     def validate_rut(self, value):
         """La ausencia de RUT debe ser NULL; '' chocaría con el índice unique."""

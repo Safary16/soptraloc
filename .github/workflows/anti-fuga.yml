@@ -25,7 +25,7 @@ jobs:
           EXCLUDE="--exclude-dir=docs --exclude-dir=__pycache__ --exclude-dir=tests --exclude-dir=migrations"
           BAD=$(grep -rniE $EXCLUDE --include="*.py" --include="*.html" --include="*.js" --include="*.md" --include="*.txt" \
              "\b(REDBULL|WALMART|TOTTUS|FALABELLA|RHEEM|MEDLOG|AGUNSA|SITRANS|TERCOP|CONT?OPSA)\b" \
-             apps templates scripts config README.md 2>/dev/null | grep -v "tests/" | head -30 || true)
+             apps templates scripts config panel README.md 2>/dev/null | grep -v "tests/" | head -30 || true)
           if [ -n "$BAD" ]; then
             echo "::error::Nombres de clientes reales en archivos versionados (vitrina pública prohibida):"
             echo "$BAD"
@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
           BAD=$(grep -rnE "(password|passwd|api[_-]?key|secret|token)\s*=\s*['\"][^'\"]{8,}['\"]" \
              --include="*.py" --include="*.sh" --include="*.js" --include="*.json" --include="*.yml" --include="*.yaml" \
-             apps templates scripts config 2>/dev/null | head -20 || true)
+             apps templates scripts config panel 2>/dev/null | head -20 || true)
           if [ -n "$BAD" ]; then
             echo "::error::Posibles credenciales literales. Mover a env/vault (regla: nunca en el repo)."
             echo "$BAD"

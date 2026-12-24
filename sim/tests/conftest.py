@@ -62,6 +62,10 @@ def entorno_real(monkeypatch, tmp_path):
         pytest.skip("datos reales privados no disponibles")
     monkeypatch.setenv(anon_bridge.ENV_PRIVATE_DIR, str(tmp_path / "privado_real"))
     monkeypatch.setenv(anon_bridge.ENV_SECRET, "clave-solo-tests-datos-privados")
+    # ROOT FIX del sweep PII (Safari, dictamen 29§4): el mapa inverso que persiste `Anon` tiene
+    # CLAVES REALES (patente/conductor…) y cada corrida dejaba una copia en tmp (TMPDIR bajo el
+    # workspace). En tests NUNCA se persiste: el cache vive solo en memoria.
+    monkeypatch.setattr(anon_bridge.load_anon_module().Anon, "_persist", lambda self: None)
     return p
 
 

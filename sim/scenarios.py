@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .config import ESCENARIOS, SimConfig
 from .data import HUB, Datos, ServicioAnon, franja_de
+from .jornada import Jornada, cargar_desde_entorno as cargar_jornada
 from .rng import KeyedRNG
 from .timemodel import NominalModel, TruthModel
 from .world import CamionSpec, Mundo, ServicioSpec, Shock
@@ -61,6 +62,12 @@ def generar_mundo(
     topo = datos.topologia
     nominal = NominalModel(topo, cfg.detour)
     pool_idx = {p: i for i, p in enumerate(datos.pool_pares)}
+
+    # Perfil de JORNADA medido en el GPS (arranque, ventana activa, posicion de cada servicio dentro
+    # de la jornada). `None` = sin perfil, y entonces el generador hace EXACTAMENTE lo de siempre.
+    # Con `determinista=True` tampoco se usa: ese modo tiene que seguir siendo reproducible sin
+    # depender de que exista un archivo privado al lado.
+    jornada: Optional[Jornada] = None if determinista else cargar_jornada()
 
     # ------------------------------------------------------------------ dia plantilla
     dias = datos.dias_validos(cfg.min_servicios_dia)
@@ -108,8 +115,11 @@ def generar_mundo(
             d = rng.weighted_choice(term, term_w, "D", clave)
             return "expo", p, d, HUB
         p = rng.weighted_choice(term, term_w, "P", clave)
-        r = p if rng.u("rp", clave) < cfg.prob_retorno_mismo_deposito else rng.weighted_choice(term, term_w, "R", clave)
-        return "imp", p, topo.cd_servicio, r
+        # F5 (diag 22-12): la flota real vuelve a la BASE tras cada destino (medido: 84 % de los
+        # retornos cierran en la base; retorno x->HUB sin geometria observada). Antes el retorno era
+        # un terminal (`prob_retorno_mismo_deposito`), y el motor parte la pierna siguiente desde
+        # `c.loc` = ese retorno -> tramos terminal->terminal que la flota no hace.
+        return "imp", p, topo.cd_servicio, HUB
 
     def _ancho(tipo: str, clave: str) -> float:
         tabla = cfg.ancho_ventana_expo if tipo == "expo" else cfg.ancho_ventana_imp
@@ -147,6 +157,24 @@ def generar_mundo(
     def _gap(clave: str) -> float:
         return 0.0 if determinista else rng.uniform(cfg.gap_min[0], cfg.gap_min[1], "gap", clave)
 
+    def _arranque(clave: str) -> float:
+        """Corrimiento del primer servicio del camion, del perfil medido o del uniforme de siempre."""
+        if jornada is not None:
+            return jornada.arranque_min(rng, clave)
+        return 0.0 if determinista else rng.uniform(cfg.arranque_turno_min[0],
+                                                    cfg.arranque_turno_min[1], "arr", clave)
+
+    def _ventana(jp: int, k: int) -> float:
+        """Ventana activa de la cadena: distribucion medida, o 0 (=> comportamiento de siempre)."""
+        if jornada is None or determinista or k <= 0:
+            return 0.0
+        return jornada.ventana_min(rng, f"v{jp}")
+
+    def _posiciones(k: int) -> List[float]:
+        if jornada is None or determinista:
+            return []
+        return jornada.posiciones(k)
+
     # secuencias nominales por camion-dia (orden del archivo)
     por_camion: Dict[Tuple[str, str], List[int]] = {}
     for j, s in enumerate(reales):
@@ -156,21 +184,28 @@ def generar_mundo(
     construidos: Dict[int, Tuple[ServicioSpec, Optional[str]]] = {}
     desborde: List[int] = []
     for par, js in por_camion.items():
-        cursor = cfg.t_inicio + (
-            0.0 if determinista
-            else rng.uniform(cfg.arranque_turno_min[0], cfg.arranque_turno_min[1], "arr", pool_idx[par])
-        )
+        clave_par = f"c{pool_idx[par]}"
+        arr = _arranque(clave_par)
+        cursor = cfg.t_inicio + arr
+        # Ventana activa del camion (distribucion medida): los k servicios se reparten sobre ESA
+        # jornada usando la posicion real de las piernas, en lugar de apelotonarse despues del
+        # arranque. Es la palanca de "la jornada del sim se cierra 4 h antes".
+        ventana_cam = _ventana(pool_idx[par], len(js))
+        posiciones = _posiciones(len(js))
         loc = HUB
-        for j in js:
+        for orden, j in enumerate(js):
             clave = f"r{j}"
             tipo, p, d, r = _nodos(clave)
             ready = _ceil5(cursor)
+            if posiciones:
+                objetivo = cfg.t_inicio + arr + ventana_cam * posiciones[orden]
+                ready = max(ready, _ceil5(objetivo))
             if ready > cfg.ready_max_min:
                 desborde.append(j)  # la cadena nominal no alcanza: pasa a camiones de reserva
                 continue
             ventana, libre = _construir(loc, p, d, r, ready, tipo, clave)
             cursor = libre + _gap(clave)
-            loc = r
+            loc = HUB   # F5: encadenar via base (antes `loc = r`: terminal->terminal)
             construidos[j] = (
                 ServicioSpec("", reales[j].contenedor, tipo, p, d, r, _creado(ready, clave), ready, ventana),
                 cam_de_par.get(par),
@@ -178,10 +213,7 @@ def generar_mundo(
 
     # desborde -> cadenas nominales de los camiones de reserva (siguen siendo plan factible)
     res_ids = [cam_de_par[p] for p in reserva if p in cam_de_par]
-    cur_res = {
-        cid: cfg.t_inicio + (0.0 if determinista else rng.uniform(cfg.arranque_turno_min[0], cfg.arranque_turno_min[1], "arr_res", cid))
-        for cid in res_ids
-    }
+    cur_res = {cid: cfg.t_inicio + _arranque(f"q{cid}") for cid in res_ids}
     loc_res = {cid: HUB for cid in res_ids}
     for j in desborde:
         clave = f"r{j}"
@@ -251,6 +283,13 @@ def generar_mundo(
         "n_dinamicos": float(sum(1 for s in servicios if s.creado_t > cfg.t_plan)),
         "mult_eventos": float(mult_ev),
         "n_planificados": float(len(plan)),
+        # QC de la jornada medida: si el perfil esta puesto tiene que leerse, no suppose. La bandera
+        # va como numero porque `info` es un diccionario de escalares.
+        "jornada_activada": 1.0 if jornada is not None else 0.0,
+        "jornada_ventana_mediana_min": (float(jornada.resumen()["ventana_mediana_min"])
+                                        if jornada is not None else 0.0),
+        "jornada_arranques_recortados": (float(jornada.resumen()["cadenas_con_arranque_recortado"])
+                                         if jornada is not None else 0.0),
     }
     return Mundo(
         seed=seed, estrato=estrato, dow=dow, cfg=cfg, topo=topo, camiones=camiones, servicios=servicios,

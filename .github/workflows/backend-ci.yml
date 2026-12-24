@@ -8,6 +8,7 @@ on:
     paths:
       - 'apps/**'
       - 'config/**'
+      - 'sim/**'
       - 'requirements.txt'
       - 'manage.py'
   pull_request:
@@ -15,6 +16,7 @@ on:
     paths:
       - 'apps/**'
       - 'config/**'
+      - 'sim/**'
       - 'requirements.txt'
       - 'manage.py'
   workflow_dispatch:
@@ -55,3 +57,43 @@ jobs:
 
       - name: Test suite
         run: python manage.py test --verbosity 1
+
+      # --- Bloque sim (integrador: Safari, 20-12; fuente: bloque de Flaco reportes/ci_micro_on_block.yml) ---
+      # P7: manage.py test NO levanta sim/tests (se ejecutan 0). Se corren explicitamente aqui.
+      # El perfil de micro-paradas NO vive en el repo: se genera sintetico en RUNNER_TEMP (fuera
+      # del repo), justo lo que exige el cargador. Con un JSON real dentro del repo reventaria.
+
+      - name: Sim tests (pytest puro, micro-paradas ENCENDIDA)
+        env:
+          SOPTRALOC_MICRO_PARADAS: ${{ runner.temp }}/micro/micro_paradas_sim.json
+        run: |
+          python -c "from pathlib import Path; from sim.synthetic import escribir_micro_paradas_sinteticas as w; w(Path(r'${{ runner.temp }}')/'micro')"
+          python -m pytest sim/tests -q --verbosity 1
+
+      - name: Gate de determinismo (etiqueta fija ci-micro-on)
+        env:
+          SOPTRALOC_MICRO_PARADAS: ${{ runner.temp }}/micro/micro_paradas_sim.json
+        run: |
+          # etiqueta FIJA: dos corridas comparan huellas solo si etiqueta + funciones coinciden.
+          python -m sim.gate_determinismo --dias 2 --etiqueta ci-micro-on --exige-micro on \
+            --json "${{ runner.temp }}/gate_ci_micro_on.json"
+
+      - name: Gate de determinismo (default-ON via SOPTRALOC_CAMPO_DIR)
+        env:
+          SOPTRALOC_CAMPO_DIR: ${{ runner.temp }}/campo
+        run: |
+          # Cubre la resolucion (2) de cargar_desde_entorno: sin SOPTRALOC_MICRO_PARADAS,
+          # la tabla se toma de SOPTRALOC_CAMPO_DIR (mismo mecanismo que el mundo de
+          # entrenamiento). Perfil sintetico adentro, fuera del repo.
+          python -c "from pathlib import Path; from sim.synthetic import escribir_micro_paradas_sinteticas as w; w(Path(r'${{ runner.temp }}')/'campo')"
+          python -m sim.gate_determinismo --dias 2 --etiqueta ci-campo-on-default --exige-micro on \
+            --json "${{ runner.temp }}/gate_ci_campo_on.json"
+
+      - name: Gate de determinismo (etiqueta fija ci-micro-off)
+        run: |
+          unset SOPTRALOC_MICRO_PARADAS || true
+          python -m sim.gate_determinismo --dias 2 --etiqueta ci-micro-off --exige-micro off \
+            --json "${{ runner.temp }}/gate_ci_micro_off.json"
+        # La etiqueta tiene que significar lo que dice: --exige-micro falla (exit 2) si el estado
+        # resuelto de funciones no coincide. Las huellas se comparan solo DENTRO de la etiqueta
+        # (2 corridas por etiqueta = determinismo); valores historicos de huella no se fijan aqui.

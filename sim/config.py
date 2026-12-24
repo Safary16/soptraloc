@@ -8,6 +8,7 @@ dia simulado (270 = 04:30), salvo que se indique otra cosa.
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 
@@ -39,6 +40,13 @@ class SimConfig:
     umbral_rechazo_min: float = 60.0
     # Limites duros opcionales por nodo anonimo/local (sin nombres de clientes).
     ventana_fin_max_por_destino: Dict[str, float] = field(default_factory=dict)
+    # Regla del CD (Seba, 23-12-2026: "1 hora atrasado es servicio rechazado"; 09:39: "desde la hora de
+    # programacion"): llegar >= este atraso sobre la HORA PROGRAMADA (cita = inicio de la ventana
+    # ORIGINAL) = servicio rechazado -> metricas `*_cita`. Las metricas v2 sin sufijo (`n_rechazados`,
+    # `perdida_atraso_eq`) lo miden desde el cierre de la ventana simulada (supuesto; se conservan para
+    # reproducir v2). Hoy solo entra en METRICAS y en la recompensa del cerebro: el motor todavia no
+    # devuelve al camion rechazado (limite declarado).
+    umbral_rechazo_min: float = 60.0
 
     # ---- operador humano de respaldo ("lo manual queda de respaldo") ---------------
     operador_respaldo: bool = True
@@ -64,7 +72,10 @@ class SimConfig:
     holgura_min: Tuple[float, float] = (0.0, 20.0)      # holgura sobre el arribo nominal a CD
     gap_min: Tuple[float, float] = (0.0, 40.0)          # espera entre servicios del mismo camion
     arranque_turno_min: Tuple[float, float] = (0.0, 90.0)  # escalonamiento del primer servicio
-    ready_max_min: float = 840.0         # 14:00: un servicio no se libera despues (desborda a reserva)
+    # Horizonte de liberacion (medido 22-12, reportes/medicion_hora_liberacion_20261222.md): 31,1 % de las
+    # liberaciones reales ocurre despues de las 14:00 (840 desbordaba a reserva) y la cola cierra p95 19:47
+    # (IC95 19:14-20:16). 1200 = 20:00 cubre el 95 %; 1140 queda como contraste de la misma tanda.
+    ready_max_min: float = 1200.0        # 20:00: horizonte de liberacion (F-quietud r17)
     prob_retorno_mismo_deposito: float = 0.5
 
     # ---- modelo de tiempos ----------------------------------------------------------
@@ -75,6 +86,10 @@ class SimConfig:
     sigma_fallback_cv: float = 0.35      # CV supuesto cuando el predictor no entrega desviacion
     espera_minima_restante_min: float = 3.0
     truth: str = "pools"                 # 'pools' (actual) | 'campo' (posterior de velocidades)
+    # MODELO DE PARADAS en 4 piezas (timemodel, dictamen 23). Explícito-only: default OFF en el
+    # repo público (env SOPTRALOC_PARADAS_MODEL=on). Unidades del modelo: min (declaradas en
+    # paradas_modelo_v1.json). Con OFF, tramo/dwell son byte-idénticos al modelo sin piezas.
+    paradas_model: bool = field(default_factory=lambda: os.environ.get("SOPTRALOC_PARADAS_MODEL", "") == "on")
 
     def con(self, **cambios: Any) -> "SimConfig":
         return dataclasses.replace(self, **cambios)

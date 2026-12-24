@@ -1,0 +1,172 @@
+<!doctype html>
+<!-- ENC4 Fase 1 — PANEL DE OBSERVACIÓN del simulador (dictamen 27; regalo de Seba 2026-12-21).
+     Mundo SINTÉTICO, seudónimos, cero PII. Todo es SIMULACIÓN: el sello es del código, no una
+     opción. Mapa = canvas propio (sin tokens de mapa en un Pages público = credencial expuesta).
+     Unidades: t en min desde medianoche; gap en min (real − fin de ventana programada). -->
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>SOPTRALOC · Panel de simulación — Fase 1 (observación)</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #0f1720; color: #e8edf2; }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 16px; background: #16222e; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .sello { background: #7a4b00; color: #ffd580; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: .4px; }
+  main { display: grid; grid-template-columns: 420px 1fr; gap: 12px; padding: 12px 16px; }
+  .tarjeta { background: #16222e; border: 1px solid #223242; border-radius: 10px; padding: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 4px 6px; text-align: left; border-bottom: 1px solid #223242; }
+  th { color: #8aa2b5; font-weight: 600; }
+  .gap-ok { color: #6fdc8c; } .gap-fuera { color: #ff8873; } .sin-llegada { color: #8aa2b5; }
+  #controles { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+  button { background: #23384c; color: #e8edf2; border: none; border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 13px; }
+  button.activa { background: #2f6fb6; }
+  input[type=range] { flex: 1; }
+  #reloj { font-variant-numeric: tabular-nums; font-size: 14px; }
+  canvas { width: 100%; background: #0c131b; border-radius: 8px; }
+  #eventos li { font-size: 12.5px; padding: 2px 0; color: #c8d4de; }
+  .tag { padding: 1px 7px; border-radius: 5px; background: #23384c; font-size: 11.5px; }
+  .tag.evt-atasco { background: #7a4b00; color: #ffd580; }
+  .tag.evt-falla { background: #6e1f1a; color: #ff9f8b; }
+  .tag.evt-noshow { background: #3c2a55; color: #cdb6ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SOPTRALOC · panel de observación (Fase 1)</h1>
+  <span class="sello">SIMULACIÓN · ES_SIMULACION=TRUE · NUNCA PRODUCCIÓN</span>
+  <span class="tag" id="sel-dia">día 2026-12-20 · mundo sintético</span>
+</header>
+<main>
+  <section class="tarjeta">
+    <div id="controles">
+      <button id="pausa">⏸ pausa</button>
+      <button data-vel="1" class="vel activa">1x</button>
+      <button data-vel="2" class="vel">2x</button>
+      <button data-vel="4" class="vel">4x</button>
+      <span id="reloj">00:00</span>
+      <input id="slider" type="range" min="0" max="100" value="0">
+      <button id="ev-falla" class="tag evt-falla">+ falla</button>
+      <button id="ev-atasco" class="tag evt-atasco">+ atasco</button>
+      <button id="ev-noshow" class="tag evt-noshow">+ no-show</button>
+    </div>
+    <table>
+      <thead><tr><th>servicio</th><th>CD</th><th>camión</th><th>prog. (fin)</th><th>llegada</th><th>gap</th></tr></thead>
+      <tbody id="filas"></tbody>
+    </table>
+    <h3 style="font-size:13px;color:#8aa2b5;margin:10px 0 4px">eventos de la UI (esta sesión)</h3>
+    <ul id="eventos" style="margin:0;padding-left:18px"></ul>
+  </section>
+  <section class="tarjeta">
+    <canvas id="mapa" width="1100" height="760"></canvas>
+  </section>
+</main>
+<script src="estado_dia.js"></script>
+<script>
+// ============ estado del reloj de simulación (pausa / 1x / 2x / 4x) ============
+if (!window.ESTADO || window.ESTADO.es_simulacion !== true) {
+  document.body.innerHTML = "<h1 style='padding:30px'>SIN DATOS de simulación: este panel NUNCA muestra producción.</h1>";
+  throw new Error("es_simulacion != true: panel abortado a propósito");
+}
+const E = window.ESTADO, frames = E.frames, servicios = E.servicios;
+let tSim = frames.length ? frames[0].t : 0, tFin = frames.length ? frames[frames.length - 1].t : 1, vel = 1, enMarcha = true, ultimoTs = null;
+
+const $ = s => document.querySelector(s);
+const hhmm = m => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(Math.floor(m % 60)).padStart(2, "0");
+const gapOk = g => g !== null && g <= 0;                      // llegó dentro de la ventana programada
+
+// ============ tabla de servicios: programada vs real, gap = desvío ============
+function pintarTabla() {
+  const filas = servicios.map(s => {
+    const llegada = (s.llegada !== null && s.llegada <= tSim) ? s.llegada : null;
+    const gap = llegada !== null ? s.gap : null;
+    const clase = gap === null ? "sin-llegada" : (gapOk(gap) ? "gap-ok" : "gap-fuera");
+    const evento = window.EVENTOS.find(e => e.servicio === s.id);
+    return `<tr id="fila-${s.id}" data-serv="${s.id}">
+      <td>${s.id}${evento ? ` <span class="tag evt-${evento.tipo === "no-show" ? "noshow" : evento.tipo}">${evento.tipo}</span>` : ""}</td>
+      <td>${s.cd}</td><td>${s.camion || "—"}</td><td>${hhmm(s.programada[1])}</td>
+      <td>${llegada === null ? "—" : hhmm(llegada)}</td>
+      <td class="${clase}">${gap === null ? "·" : (gap > 0 ? "+" : "") + gap.toFixed(0) + " min"}</td>
+    </tr>`;
+  }).join("");
+  $("#filas").innerHTML = filas;
+  for (const s of servicios) if (s.llegada !== null && s.llegada <= tSim) {
+    const fila = document.getElementById("fila-" + s.id);
+    fila.onclick = () => { ultimoServicio = s.id; marcarServicio(); };
+  }
+}
+
+// ============ mapa en vivo: canvas propio (sin tokens: no hay Mapbox en Pages público) ============
+const cv = $("#mapa"), ctx = cv.getContext("2d");
+let lats = [], lngs = [];
+for (const f of frames) for (const p of f.puntos) { lats.push(p[1]); lngs.push(p[2]); }
+const laMin = Math.min(...lats), laMax = Math.max(...lats), lnMin = Math.min(...lngs), lnMax = Math.max(...lngs);
+const px = lng => 20 + ((lng - lnMin) / (lnMax - lnMin || 1)) * (cv.width - 40);
+const py = la => cv.height - 20 - ((la - laMin) / (laMax - laMin || 1)) * (cv.height - 40);
+
+function pintarMapa() {
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const f = frames.find(f => f.t >= tSim) || frames[frames.length - 1];
+  if (!f) return;
+  for (const p of f.puntos) {
+    ctx.beginPath();
+    ctx.arc(px(p[2]), py(p[1]), p[4] === 1 ? 3.5 : 5, 0, 2 * Math.PI);   // quieto = punto chico
+    ctx.fillStyle = p[4] === 1 ? "#8aa2b5" : p[3] > 80 ? "#ff8873" : "#6fdc8c";
+    ctx.fill();
+  }
+  for (const e of window.EVENTOS) {
+    const s = servicios.find(x => x.id === e.servicio);
+    if (!s) continue;
+    const fSrv = frames.find(f => f.t >= e.t) || frames[frames.length - 1];
+    const cam = fSrv && fSrv.puntos.find(p => p[0] === s.camion);
+    if (cam) {
+      ctx.beginPath(); ctx.arc(px(cam[2]), py(cam[1]), 11, 0, 2 * Math.PI);
+      ctx.strokeStyle = "#ffd580"; ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
+  ctx.fillStyle = "#8aa2b5"; ctx.font = "12px system-ui";
+  ctx.fillText(`${hhmm(tSim)} · ${f.puntos.length} camiones observados · unidades: min/decimales de grado`, 24, 24);
+}
+
+// ============ eventos desde UI (falla / atasco / no-show) — solo sesión, simulación ============
+window.EVENTOS = [];
+let ultimoServicio = servicios.length ? servicios[0].id : null;
+function marcarServicio() {
+  pintarTabla();
+}
+function crearEvento(tipo) {
+  window.EVENTOS.push({ t: Math.round(tSim), tipo, servicio: ultimoServicio });
+  $("#eventos").insertAdjacentHTML("beforeend",
+    `<li><b>t=${hhmm(tSim)}</b> · <span class="tag evt-${tipo === "no-show" ? "noshow" : tipo}">${tipo}</span> sobre <b>${ultimoServicio || "—"}</b> (simulación)</li>`);
+  pintarMapa(); pintarTabla();
+}
+$("#ev-falla").onclick = () => crearEvento("falla");
+$("#ev-atasco").onclick = () => crearEvento("atasco");
+$("#ev-noshow").onclick = () => crearEvento("no-show");
+
+// ============ reloj: pausa / 1x / 2x / 4x + scrub ============
+$("#pausa").onclick = e => { enMarcha = !enMarcha; e.target.textContent = enMarcha ? "⏸ pausa" : "▶ seguir"; };
+for (const b of document.querySelectorAll(".vel")) {
+  b.onclick = () => {
+    vel = Number(b.dataset.vel);
+    for (const o of document.querySelectorAll(".vel")) o.classList.toggle("activa", o === b);
+  };
+}
+$("#slider").max = String(Math.round(tFin));
+$("#slider").oninput = e => { tSim = Number(e.target.value); pintarMapa(); pintarTabla(); $("#reloj").textContent = hhmm(tSim); };
+
+function paso(ts) {
+  if (ultimoTs === null) ultimoTs = ts;
+  const dtMs = ts - ultimoTs; ultimoTs = ts;
+  if (enMarcha) {
+    tSim = Math.min(tSim + (dtMs / 1000) * 2 * vel, tFin);   // 1x = 2 min sim por segundo real (reloj del panel)
+    $("#slider").value = String(Math.round(tSim));
+    $("#reloj").textContent = hhmm(tSim);
+  }
+  pintarMapa(); pintarTabla();
+  requestAnimationFrame(paso);
+}
+pintarMapa(); pintarTabla(); requestAnimationFrame(paso);
+</script>
+</body>
+</html>
