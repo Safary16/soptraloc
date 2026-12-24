@@ -1,6 +1,7 @@
 """Pruebas del worker caliente con fixtures anónimas 100% sintéticas."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -108,7 +109,7 @@ class CalienteBase(TestCase):
     def _dia(self, fecha, filas):
         (self.root / "dias" / f"{fecha}.json").write_text(json.dumps(filas), encoding="utf-8")
 
-    def _candidatos(self, programacion):
+    def _candidatos(self, programacion, **kwargs):
         return [{
             "driver": self.driver, "score": Decimal("0.95"), "desglose": {},
             "score_por_dimension": {}, "weights": {}, "anomalies": [],
@@ -146,6 +147,23 @@ class DefaultOffTests(CalienteBase):
         with self.assertRaises(PermissionError):
             importar_dia(self.root, FECHA, permitir_escritura=True, entorno="caliente", observado_hasta=self.ahora)
         self.assertEqual(Programacion.objects.count(), 0)
+
+    def test_worker_no_invoca_la_app_movil(self):
+        rutas = (
+            "apps/dia/caliente.py",
+            "apps/dia/gps_replica.py",
+            "apps/core/services/ingest_dia.py",
+            "apps/core/management/commands/trabajar_dia_real.py",
+        )
+        raiz = Path(__file__).resolve().parents[2]
+        for ruta in rutas:
+            arbol = ast.parse((raiz / ruta).read_text(encoding="utf-8"))
+            llamadas_moviles = [
+                nodo.func.attr for nodo in ast.walk(arbol)
+                if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute)
+                and nodo.func.attr in {"actualizar_posicion", "track_location"}
+            ]
+            self.assertEqual(llamadas_moviles, [])
 
     def test_regla_dueno_quedo_en_docstrings(self):
         import apps.core.test_fuentes_externas_solo_lectura as guarda
@@ -187,6 +205,83 @@ class WorkerCalienteTests(CalienteBase):
         self.assertNotIn("asignadas", segunda)
         self.assertEqual(Programacion.objects.count(), 1)
         self.assertEqual(Programacion.objects.get().driver, self.driver)
+
+    def test_greedy_ignora_posicion_sin_origen_certificado_y_no_la_pisa(self):
+        from apps.core.services.anomaly_detector import ETAEstimator
+
+        self.driver.ultima_posicion_lat = -33.123
+        self.driver.ultima_posicion_lng = -70.456
+        self.driver.save(update_fields=["ultima_posicion_lat", "ultima_posicion_lng"])
+        with self.env:
+            importar_dia(
+                self.root, FECHA, permitir_escritura=True,
+                entorno="caliente", observado_hasta=self.ahora,
+            )
+        vistas = []
+
+        def eta(programacion, driver):
+            vistas.append((driver.ultima_posicion_lat, driver.ultima_posicion_lng))
+            return 30
+
+        with self.env, patch.object(ETAEstimator, "estimate_minutes", side_effect=eta), patch.object(
+            AssignmentService, "_classify", return_value="DESPACHO_DIRECTO"
+        ):
+            salida = trabajar_dia_real(ahora=self.ahora)
+        self.assertEqual(salida["asignadas"], 1)
+        self.assertTrue(vistas)
+        self.assertTrue(all(par == (None, None) for par in vistas))
+        self.driver.refresh_from_db()
+        self.assertEqual(float(self.driver.ultima_posicion_lat), -33.123)
+        self.assertEqual(float(self.driver.ultima_posicion_lng), -70.456)
+
+    def test_gps_replica_es_fuente_activa_certificada_e_idempotente(self):
+        from apps.core.services.anomaly_detector import ETAEstimator
+        from apps.dia.gps_replica import ENV_GPS_REPLICA
+        from apps.drivers.models import DriverLocation
+
+        self.driver.patente = "PT-cccccccccccc"
+        self.driver.save(update_fields=["patente"])
+        sin_certificar = Driver.objects.create(
+            nombre="DRV-local-app", activo=True, presente=True,
+            ultima_posicion_lat=-33.777, ultima_posicion_lng=-70.777,
+        )
+        instante = int(self.ahora.timestamp()) - 3600
+        fuente = Path(self.tmp.name) / "gps_replica.json"
+        fuente.write_text(json.dumps([{
+            "camion": self.driver.patente, "dt": instante, "lat": -33.111, "lng": -70.555,
+        }]), encoding="utf-8")
+        huella = hashlib.sha256(fuente.read_bytes()).hexdigest()
+        vistas = []
+
+        def eta(programacion, driver):
+            vistas.append((driver.pk, driver.ultima_posicion_lat, driver.ultima_posicion_lng))
+            return 30
+
+        with patch.dict(os.environ, {ENV_GPS_REPLICA: str(fuente)}, clear=False), self.env, patch.object(
+            ETAEstimator, "estimate_minutes", side_effect=eta
+        ), patch.object(AssignmentService, "_classify", return_value="DESPACHO_DIRECTO"):
+            salida = trabajar_dia_real(ahora=self.ahora)
+        self.assertEqual(salida["gps_replica"]["sembrados"], 1)
+        self.assertEqual(salida["gps_replica"]["confiables"], 1)
+        self.assertTrue(any(
+            pk == self.driver.pk and abs(float(lat) + 33.111) < 1e-6 and abs(float(lng) + 70.555) < 1e-6
+            for pk, lat, lng in vistas if lat is not None and lng is not None
+        ))
+        self.assertTrue(all(
+            lat is None and lng is None
+            for pk, lat, lng in vistas if pk == sin_certificar.pk
+        ))
+        self.assertEqual(DriverLocation.objects.count(), 1)
+        self.assertEqual(int(DriverLocation.objects.get().timestamp.timestamp()), instante)
+        self.assertEqual(hashlib.sha256(fuente.read_bytes()).hexdigest(), huella)
+
+        with patch.dict(os.environ, {ENV_GPS_REPLICA: str(fuente)}, clear=False), self.env, patch.object(
+            AssignmentService, "obtener_conductores_disponibles_con_score", side_effect=self._candidatos
+        ):
+            segunda = trabajar_dia_real(ahora=self.ahora)
+        self.assertEqual(segunda["gps_replica"]["duplicados"], 1)
+        self.assertEqual(DriverLocation.objects.count(), 1)
+        self.assertEqual(hashlib.sha256(fuente.read_bytes()).hexdigest(), huella)
 
     def test_hora_desconocida_no_se_asigna(self):
         fila = servicio()
@@ -259,6 +354,12 @@ class GuardasOperativasTests(TestCase):
             fase=None, fase_inicio=None, fase_origen=None, fase_destino=None,
             cola=(), n_servicios=0,
         )
+
+    def test_timestamp_gps_acepta_datetime_logico_parquet(self):
+        from apps.dia.gps_replica import _instante_gps
+
+        instante = datetime.fromisoformat("2026-12-03T14:00:00+00:00")
+        self.assertEqual(_instante_gps(instante), instante)
 
     def test_congelado_cooldown_tope_y_expo(self):
         guard = GuardRails(_config())

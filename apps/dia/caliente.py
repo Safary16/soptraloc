@@ -5,6 +5,12 @@ entrenamiento; escribir solo en soptraloc'.
 
 * Fuentes externas: lectura absoluta. Este módulo no importa clientes HTTP ni abre una
   planilla para escritura. Lee la réplica dataset_v3 y conserva sólo hitos <= ``ahora``.
+* Posiciones: la fuente activa autorizada es ``SOPTRALOC_GPS_REPLICA`` (GPS de flota),
+  NUNCA la app del chofer hoy. La app existente queda intacta, como fuente alterna futura.
+  ``gps_replica`` siembra snapshots anónimos en Driver/DriverLocation propios. Greedy sólo
+  usa coordenadas almacenadas cuyo id haya sido certificado por esta réplica; cualquier otro
+  dato previo se ignora con una copia en memoria, sin borrarlo. Sin réplica, no hay posición
+  activa y la vista declara HUB; sembrar por app no existe en este camino.
 * Salida: ``Programacion``, ``AssignmentService``, eventos y ``RegistroOperacion`` de la
   DB configurada para soptraloc. Nada sale a Drive, Drivetech ni a otro TMS.
 * ``SOPTRALOC_CALIENTE`` vale OFF salvo el valor explícito ``on``. La primera instrucción
@@ -38,6 +44,7 @@ from apps.core.services.ingest_dia import ENV_CALIENTE, importar_dia, leer_dia
 from apps.core.services.ingest_planillas import sin_auto_asignacion
 from apps.drivers.models import Driver
 from apps.programaciones.models import Programacion, RegistroOperacion
+from .gps_replica import ENV_GPS_REPLICA, cargar_snapshots, sembrar_snapshots
 from sim.config import SimConfig
 from sim.detector import Detector, GuardRails
 from sim.interfaces import Cambio, CamionView, Estado, ServicioView
@@ -177,6 +184,7 @@ def _vista_servicio(
 def _estado(
     programaciones: Sequence[Programacion], conductores: Sequence[Driver],
     predictor: PerfilAnonimo, fecha: str, ahora: datetime, cfg: SimConfig,
+    ids_posicion_replica=frozenset(),
 ) -> Estado:
     vistas = [vista for p in programaciones if (vista := _vista_servicio(p, fecha, ahora)) is not None]
     por_camion: dict[str, list[ServicioView]] = {}
@@ -193,7 +201,8 @@ def _estado(
         actual = next((s for s in por_camion.get(cid, []) if s.estado == "en_curso"), None)
         decor = next((p for p in programaciones if p.driver_id == driver.pk and p.fecha_inicio_ruta and p.fecha_inicio_ruta <= ahora and not p.fecha_arribo_cd), None)
         camiones.append(CamionView(
-            id=cid, conductor=driver.nombre, patente=driver.patente or "", ubicacion="HUB",
+            id=cid, conductor=driver.nombre, patente=driver.patente or "",
+            ubicacion="GPS_REPLICA" if driver.pk in ids_posicion_replica else "HUB",
             estado="ausente" if not (driver.activo and driver.presente) else (
                 "en_servicio" if actual is not None else "libre"
             ),
@@ -283,7 +292,10 @@ def _registrar_decision(
     )
 
 
-def _resultados_greedy(programaciones: Iterable[Programacion], ahora: datetime, politica: str) -> Counter:
+def _resultados_greedy(
+    programaciones: Iterable[Programacion], ahora: datetime, politica: str,
+    ids_posicion_replica=frozenset(),
+) -> Counter:
     resumen: Counter = Counter()
     for programacion in programaciones:
         fuente = programacion.prediccion_ml.get("dataset_v3", {}) if isinstance(programacion.prediccion_ml, dict) else {}
@@ -293,7 +305,10 @@ def _resultados_greedy(programaciones: Iterable[Programacion], ahora: datetime, 
             or programacion.container.estado in _TERMINADOS
         ):
             continue
-        resultado = AssignmentService.asignar_mejor_conductor(programacion, "soptraloc_caliente")
+        resultado = AssignmentService.asignar_mejor_conductor(
+            programacion, "soptraloc_caliente", usar_posicion_almacenada=False,
+            ids_posicion_replica=ids_posicion_replica,
+        )
         driver = resultado.get("driver")
         top = [{"recurso": driver.nombre, "score": float(resultado.get("score", 0.0))}] if driver else []
         top += list(resultado.get("alternatives", []))
@@ -483,12 +498,14 @@ def trabajar_dia_real(
     else:
         nombre_politica = getattr(policy, "nombre", policy.__class__.__name__)
     predictor = PerfilAnonimo(dataset, fecha)  # preflight causal, antes de escribir
+    snapshots, resumen_gps = cargar_snapshots(os.environ.get(ENV_GPS_REPLICA), fecha, ahora)
     cfg = _config()
     resumen: Counter = Counter()
     with sin_auto_asignacion():
         ingesta = importar_dia(
             dataset, fecha, permitir_escritura=True, entorno="caliente", observado_hasta=ahora
         )
+        ids_posicion_replica = sembrar_snapshots(snapshots, resumen_gps)
         programaciones, conductores = _consultar(ids)
         resumen["sin_hora"] = sum(
             bool((p.prediccion_ml.get("dataset_v3", {}) or {}).get("hora_desconocida"))
@@ -502,16 +519,24 @@ def trabajar_dia_real(
             and not (p.prediccion_ml.get("dataset_v3", {}) or {}).get("hora_desconocida")
         ]
         if policy is not None and nombre_politica == "greedy":
-            resumen.update(_resultados_greedy(pendientes, ahora, nombre_politica))
+            resumen.update(_resultados_greedy(
+                pendientes, ahora, nombre_politica, ids_posicion_replica
+            ))
         else:
-            estado = _estado(programaciones, conductores, predictor, fecha, ahora, cfg)
+            estado = _estado(
+                programaciones, conductores, predictor, fecha, ahora, cfg,
+                ids_posicion_replica=ids_posicion_replica,
+            )
             resumen.update(_asignaciones_politica(
                 policy, estado, {p.container.container_id: p for p in programaciones},
                 {f"D{d.pk}": d for d in conductores}, ahora, nombre_politica,
             ))
         # Re-pivote: reconstruye el estado DESPUÉS de asignar y revalida todo al persistir.
         programaciones, conductores = _consultar(ids)
-        estado = _estado(programaciones, conductores, predictor, fecha, ahora, cfg)
+        estado = _estado(
+            programaciones, conductores, predictor, fecha, ahora, cfg,
+            ids_posicion_replica=ids_posicion_replica,
+        )
         guard = GuardRails(cfg)
         detector = Detector(cfg, guard)
         alertas = detector.evaluar(estado)
@@ -555,5 +580,6 @@ def trabajar_dia_real(
         "activo": True, "fecha": fecha, "politica": nombre_politica,
         "ingesta": dict(sorted(ingesta.items())), "dias_historia": predictor.dias_leidos,
         "guardas": _guardas(), "externos_modificados": 0,
+        "gps_replica": dict(sorted(resumen_gps.items())),
     })
     return salida

@@ -6,6 +6,14 @@
 
 El comando no importa clientes HTTP de Drive/Drivetech ni escribe/editar/borra fuentes externas. Lee `dias/FECHA.json` de una réplica dataset_v3 anonimizada y escribe exclusivamente en la DB configurada para soptraloc. La prueba `apps.core.test_fuentes_externas_solo_lectura` fija esa regla mediante AST y casos de mutación. No se copian archivos al repo y no se crean pesos ni promociones de modelos.
 
+### Posiciones: réplica GPS, no dependencia de la app del chofer
+
+`SOPTRALOC_GPS_REPLICA` permite declarar una réplica de snapshots de flota (parquet o JSON) con columnas `camion,dt,lat,lng`. `camion` debe ser un seudónimo `PT-` válido y `dt` epoch UTC. Se conserva por unidad el último punto del día que no sea posterior al reloj de trabajo. La lectura parquet es por lotes para no cargar toda la traza en memoria.
+
+La fuente se usa en dos planos: entrenamiento/creencia mediante duraciones GPS históricas de dataset_v3 y posición actual mediante estos snapshots. Cada fix se asocia a un Driver propio ya existente con ese seudónimo. Se siembra un `DriverLocation` en la DB propia (idempotente por unidad+timestamp) y sus campos `ultima_posicion_*`. Greedy sólo consume coordenadas cuyo Driver fue certificado en esa semilla; otras coordenadas almacenadas de origen desconocido se ignoran mediante una copia en memoria y no se borran. Si hay placas ambiguas o no existe roster, se omite el vínculo sin inventarlo. Sin réplica o sin vínculo, la vista declara HUB y nunca cae a la app como respaldo.
+
+**La app/pantalla del conductor y su flujo `DriverLocation` existente quedan intactos como fuente alterna futura.** El worker no llama `actualizar_posicion`, no usa `/api/drivers/track_location` y no requiere teléfonos para funcionar hoy. Sembrar desde réplica no elimina ni reemplaza esa app. El orden preferido queda explícito: primero replicar/aprender GPS real; luego simular escenarios.
+
 ## Comportamiento apagado (default)
 
 `SOPTRALOC_CALIENTE` no existe en la configuración entregada y el código sólo lo habilita con el valor exacto `on` (sin distinguir mayúsculas). Sin ese valor:
@@ -23,6 +31,7 @@ Requisitos: réplica con el archivo del día e historia anónima de días anteri
 ```bash
 SOPTRALOC_CALIENTE=on \
 SOPTRALOC_INGEST_DATASET_V3=/ruta/privada/dataset_v3 \
+SOPTRALOC_GPS_REPLICA=/ruta/privada/muestra_gps_flota.parquet \
 SOPTRALOC_CEREBRO_POLICY=greedy \
 python manage.py trabajar_dia_real --fecha 2026-12-24
 ```
@@ -34,6 +43,7 @@ Sin `--fecha`, toma el día del reloj local. `--ahora ISO-8601` existe para prue
 ```bash
 SOPTRALOC_CALIENTE=on \
 SOPTRALOC_INGEST_DATASET_V3=/ruta/privada/dataset_v3 \
+SOPTRALOC_GPS_REPLICA=/ruta/privada/muestra_gps_flota.parquet \
 SOPTRALOC_CEREBRO_DEMO=on \
 SOPTRALOC_CEREBRO_POLICY=cerebro \
 SOPTRALOC_CEREBRO_PESOS=/ruta/privada/modelos/pesos.json \
@@ -52,7 +62,7 @@ python manage.py trabajar_dia_real --fecha 2026-12-24
 
 ## Límites honestos
 
-- Un proceso = un ciclo. La réplica debe actualizarse por el flujo externo ya autorizado; este frente no descarga ni sincroniza Drivetech ni planillas del mes.
+- Un proceso = un ciclo. La réplica del día y, si se necesitan posiciones, la réplica GPS deben existir y cubrir el instante de trabajo. Sin GPS vinculado trabaja con HUB declarado y deja `gps_replica.confiables=0`; nunca rellena con posiciones de la app. Este frente no implementa descarga/sincronización de Drive o Drivetech.
 - Una política greedy puede pedir revisión humana; eso queda en bitácora y no se fuerza una asignación insegura.
 - El modelo actual del TMS no representa una cola futura por conductor: si la política propone más de una asignación incompatible, la transición existente la rechaza y el motivo queda registrado. Los re-pivotes no exceden las guardas.
 - El predictor usa medianas/cuantiles de días anteriores (viaje/estadía por destino con respaldo global). Sin historia anterior falla antes de importar. No hay reentrenamiento ni promoción automática en esta rama.
