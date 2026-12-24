@@ -431,7 +431,13 @@ class RadarCampoTest(_BaseRadar):
     def test_cobertura_enlace_e_interp(self):
         cob = self.radar.cobertura()
         self.assertGreater(cob["n_campo"], 0, "debe haber fases con enlace hub->nodo")
-        self.assertGreater(cob["n_interp"], 0, "debe haber fases interp (pares no-hub sin enlace)")
+        # VARIACION DECLARADA (r20, P1/P2 — decision Safari 23-12): los pares no-hub sin enlace ya
+        # NO se dibujan en recta inventada ("interp"). Con malla viva esos tramos son HUECO
+        # DECLARADO (contrato del hueco: la pierna no existe en el dia, 0 km inventados). Lo que se
+        # conserva del contrato original es que el DIA sigue teniendo ESAS fases (visibles en
+        # `detalle`): solo cambia que su geometria se declara en vez de inventarse.
+        self.assertGreater(cob["n_interp"] + cob["n_hueco_declarado"], 0,
+                           "debe haber fases de pares no-hub sin enlace (recta de spec o hueco declarado)")
         self.assertEqual(cob["n_interp_sin_h3"], 0, "con h3 disponible ninguna fase con enlace cae a interp")
         for fila in cob["detalle"]:
             if fila["origen_dato"] == "campo":
@@ -537,11 +543,16 @@ class RadarCampoTest(_BaseRadar):
             radar._coords_csv_cache = None
 
     def test_origen_dato_y_flota_completa(self):
+        # VARIACION DECLARADA (r20, P1 feed-gap — decision Safari 23-12): con malla viva, los
+        # tramos no dibujables NO generan ticks (feed-gap = caida real de señal), asi que durante un
+        # hueco declarado la cinta puede traer menos camiones que la flota. Fuera del hueco y en modo
+        # spec (sin malla) la flota completa emite igual que siempre: el contrato "sin puntos
+        # ciegos" de la spec se valida en los 6 tests obligatorios sin-campo, intactos.
         n = 0
         for obs in self.radar.tick_desde(0.0):
-            self.assertEqual(len(obs.puntos), self.n_camiones)
+            self.assertLessEqual(len(obs.puntos), self.n_camiones)
             for p in obs.puntos:
-                self.assertIn(p.origen_dato, ("campo", "interp"))
+                self.assertIn(p.origen_dato, ("campo", "interp", "hueco_declarado", "traza"))
             n += 1
         self.assertGreater(n, 100)
 

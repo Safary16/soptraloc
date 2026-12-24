@@ -69,7 +69,10 @@ class SimConfig:
     holgura_min: Tuple[float, float] = (0.0, 20.0)      # holgura sobre el arribo nominal a CD
     gap_min: Tuple[float, float] = (0.0, 40.0)          # espera entre servicios del mismo camion
     arranque_turno_min: Tuple[float, float] = (0.0, 90.0)  # escalonamiento del primer servicio
-    ready_max_min: float = 840.0         # 14:00: un servicio no se libera despues (desborda a reserva)
+    # Horizonte de liberacion (medido 22-12, reportes/medicion_hora_liberacion_20261222.md): 31,1 % de las
+    # liberaciones reales ocurre despues de las 14:00 (840 desbordaba a reserva) y la cola cierra p95 19:47
+    # (IC95 19:14-20:16). 1200 = 20:00 cubre el 95 %; 1140 queda como contraste de la misma tanda.
+    ready_max_min: float = 1200.0        # 20:00: horizonte de liberacion (F-quietud r17)
     prob_retorno_mismo_deposito: float = 0.5
 
     # ---- modelo de tiempos ----------------------------------------------------------
