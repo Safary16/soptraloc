@@ -6,6 +6,10 @@ asignador ni los efectos de inventario del alta histórica.
 
 Seguridad y fidelidad:
 - ``importar_dia`` exige confirmación explícita y entorno='simulacion'; por defecto no escribe.
+- El entorno='caliente' es real anónimo, NO simulación: además exige SOPTRALOC_CALIENTE=on y
+  ``observado_hasta``. Ningún hito posterior a ese instante se persiste en la DB propia.
+- Regla literal del dueño: 'planillas del mes intocables; réplicas anónimas solo para
+  entrenamiento; escribir solo en soptraloc'. La única lectura es el JSON anonimizado.
 - Sin coordenadas, el servicio falla cerrado salvo omisión explícita. Nunca usa (0, 0).
 - Hora desconocida usa 00:00 sólo como centinela del DateTime legado y queda marcada;
   el valor canónico en metadatos sigue siendo null. No es una hora planificada inferida.
@@ -19,6 +23,7 @@ Seguridad y fidelidad:
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import Counter
 from datetime import datetime
@@ -39,6 +44,7 @@ ENV_FECHA = "SOPTRALOC_INGEST_FECHA"
 ENV_PERMITIR = "SOPTRALOC_INGEST_PERMITIR_ESCRITURA"
 ENV_ENTORNO = "SOPTRALOC_INGEST_ENTORNO"
 ENV_OMITIR = "SOPTRALOC_INGEST_OMITIR_SIN_COORDENADAS"
+ENV_CALIENTE = "SOPTRALOC_CALIENTE"
 
 _PSEUD = {
     "contenedor_anon": re.compile(r"^CNT-[0-9a-f]{12}$"),
@@ -190,16 +196,25 @@ def importar_dia(
     permitir_escritura: bool = False,
     entorno: str = "",
     omitir_sin_coordenadas: bool = False,
+    observado_hasta=None,
 ) -> Counter:
     """Importa un día de forma transaccional e idempotente.
 
-    La autorización debe ser explícita en el llamador Y declarar simulación. Los drivers
-    quedan inactivos/no presentes/excluidos del ML para no convertir datos de replay en
-    disponibilidad operativa. Los ``TiempoOperacion`` sin conductor no se persisten porque
-    el filtro histórico no puede excluirlos mediante ``Driver.excluir_ml``.
+    En simulación conserva el replay completo. En caliente recorta toda observación al instante
+    ``observado_hasta`` y deja la asignación humana sólo como referencia en metadatos: la política
+    decide desde ``driver=None`` sobre la DB propia. Los conductores de la fuente quedan inactivos,
+    no presentes y excluidos del ML; nunca se transforman en disponibilidad operativa.
     """
-    if not permitir_escritura or entorno.strip().lower() != "simulacion":
+    modo = entorno.strip().lower()
+    if not permitir_escritura or modo not in {"simulacion", "caliente"}:
         raise PermissionError("ingesta bloqueada: exige permitir_escritura y entorno='simulacion'")
+    caliente = modo == "caliente"
+    if caliente and os.environ.get(ENV_CALIENTE, "").strip().lower() != "on":
+        raise PermissionError(f"ingesta caliente bloqueada: exige {ENV_CALIENTE}=on")
+    if caliente and observado_hasta is None:
+        raise IngestDiaError("ingesta caliente exige observado_hasta: no se admite lectura del futuro")
+    if caliente and timezone.is_naive(observado_hasta):
+        observado_hasta = timezone.make_aware(observado_hasta, timezone.get_current_timezone())
     rows = leer_dia(dataset_dir, fecha)
     resumen: Counter = Counter(leidos=len(rows))
     cd_cache: dict[str, CD] = {}
@@ -220,11 +235,16 @@ def importar_dia(
                 resumen["omitidos_sin_coordenadas"] += 1
                 continue
             metadata = _metadata(row)
+            if caliente:
+                metadata["modo_ingesta"] = "real_anonimo"
             hour_unknown = bool(row.get("hora_desconocida"))
             scheduled = _fecha_local(None, fecha=fecha, hora_centinela=True) if hour_unknown else _fecha_local(
                 f"{fecha} {row['hora_programada']}:00", fecha=fecha
             )
-            driver = _driver(row.get("conductor_anon"), row.get("patente_anon"), driver_cache, resumen)
+            driver_fuente = _driver(
+                row.get("conductor_anon"), row.get("patente_anon"), driver_cache, resumen
+            )
+            driver = None if caliente else driver_fuente
             tipo = row.get("tipo_contenedor") or ""  # desconocido, no una capacidad 20/40 inferida
             container = Container.objects.create(
                 container_id=sid, tipo=tipo, nave="", puerto="", cliente=row.get("cliente_anon") or None,
@@ -239,6 +259,35 @@ def importar_dia(
                 flag for flag in ("hora_desconocida", "orden_desconocido", "tipo_contenedor_desconocido")
                 if metadata.get(flag)
             ]
+            inicio_viaje = _fecha_local(row.get("inicio_viaje_real"), fecha=fecha)
+            fin_viaje = _fecha_local(row.get("fin_viaje_real"), fecha=fecha)
+            start_stay = _fecha_local(row.get("inicio_estadia_real"), fecha=fecha)
+            end_stay = _fecha_local(row.get("fin_estadia_real"), fecha=fecha)
+            viaje = row.get("viaje_real_min")
+            stay = row.get("estadia_real_min")
+            arribo = start_stay or fin_viaje
+            if caliente:
+                def observado(instante):
+                    return instante is not None and instante <= observado_hasta
+
+                inicio_viaje = inicio_viaje if observado(inicio_viaje) else None
+                fin_viaje = fin_viaje if observado(fin_viaje) else None
+                start_stay = start_stay if observado(start_stay) else None
+                end_stay = end_stay if observado(end_stay) else None
+                arribos = [instante for instante in (start_stay, fin_viaje) if instante is not None]
+                arribo = min(arribos) if arribos else None
+                viaje = viaje if inicio_viaje is not None and fin_viaje is not None else None
+                stay = stay if start_stay is not None and end_stay is not None else None
+                # Ni la bitácora ni el JSON operativo pueden transportar resultados futuros.
+                for clave, instante in (
+                    ("inicio_viaje_real", inicio_viaje), ("fin_viaje_real", fin_viaje),
+                    ("inicio_estadia_real", start_stay), ("fin_estadia_real", end_stay),
+                ):
+                    metadata[clave] = instante.strftime("%Y-%m-%d %H:%M:%S") if instante else None
+                metadata["viaje_real_min"] = viaje
+                metadata["estadia_real_min"] = stay
+                if stay is None:
+                    metadata["estrato_estadia"] = None
             programacion = Programacion.objects.create(
                 container=container, cd=cd, fecha_programada=scheduled,
                 cliente=row.get("cliente_anon") or "", driver=driver,
@@ -246,26 +295,29 @@ def importar_dia(
                 observaciones=json.dumps(metadata, ensure_ascii=False, sort_keys=True),
                 anomalias_detectadas=anomalies,
                 prediccion_ml={"dataset_v3": metadata, "prediccion": None},
-                fecha_inicio_ruta=_fecha_local(row.get("inicio_viaje_real"), fecha=fecha),
-                fecha_arribo_cd=_fecha_local(row.get("inicio_estadia_real") or row.get("fin_viaje_real"), fecha=fecha),
-                fecha_liberacion_conductor=_fecha_local(row.get("fin_estadia_real"), fecha=fecha),
+                fecha_inicio_ruta=inicio_viaje,
+                fecha_arribo_cd=arribo,
+                fecha_liberacion_conductor=end_stay,
             )
-            viaje = row.get("viaje_real_min")
             RegistroOperacion.objects.create(
                 programacion=programacion, service_id=sid,
-                recurso_asignado="/".join(filter(None, (row.get("conductor_anon"), row.get("patente_anon")))),
+                recurso_asignado="" if caliente else "/".join(
+                    filter(None, (row.get("conductor_anon"), row.get("patente_anon")))
+                ),
                 clasificacion_sistema="REVISION_OPERADOR", decision_operador="PENDIENTE",
                 anomalias_detectadas=anomalies,
                 eta_real_min=int(round(float(viaje))) if viaje is not None else None,
-                similitud_historica_usada=[{"fuente": "dataset_v3", "observacion_real": True}],
+                similitud_historica_usada=[{
+                    "fuente": "dataset_v3",
+                    "observacion_real": bool(
+                        inicio_viaje or arribo or end_stay
+                    ) if caliente else True,
+                }],
             )
-            stay = row.get("estadia_real_min")
-            start_stay = _fecha_local(row.get("inicio_estadia_real"), fecha=fecha)
-            end_stay = _fecha_local(row.get("fin_estadia_real"), fecha=fecha)
-            if stay is not None and start_stay and end_stay and driver:
+            if stay is not None and start_stay and end_stay and driver_fuente:
                 minutes = int(round(float(stay)))
                 TiempoOperacion.objects.create(
-                    cd=cd, conductor=driver, container=container, tipo_operacion="descarga_cd",
+                    cd=cd, conductor=driver_fuente, container=container, tipo_operacion="descarga_cd",
                     tiempo_estimado_min=minutes, tiempo_real_min=minutes,
                     hora_inicio=start_stay, hora_fin=end_stay,
                     # Las estadías largas NO son anomalías descartables: conservar y estratificar.
